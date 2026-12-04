@@ -334,8 +334,9 @@ void TerminalItem::paint(QPainter *painter) {
   ghostty_render_state_update(m_renderState, m_terminal);
 
   GhosttyRenderStateRowIterator iter = nullptr;
-  GhosttyResult r = ghostty_render_state_row_iterator_new(nullptr, &iter);
-  if (r != GHOSTTY_SUCCESS) return;
+  GhosttyResult r = ghostty_render_state_get(
+    m_renderState, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &iter);
+  if (r != GHOSTTY_SUCCESS || !iter) return;
 
   GhosttyRenderStateRowCells cells = nullptr;
   ghostty_render_state_row_cells_new(nullptr, &cells);
