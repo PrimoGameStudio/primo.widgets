@@ -71,6 +71,12 @@
       "requireArt": true,
       "hideIds": ["480"],
       "names": {}
+    },
+    "stickyNotes": {
+      "enabled": true,
+      "workspace": "all",
+      "hidden": false,
+      "alwaysOnTop": false
     }
   }
 }

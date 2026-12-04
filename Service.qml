@@ -104,12 +104,23 @@ Item {
         steamId: "",
         steamRoot: "",
         names: ({})
+      },
+      stickyNotes: {
+        enabled: true,
+        workspace: "all",
+        hidden: false,
+        alwaysOnTop: false
       }
     }
   })
 
   property var settings: root.defaults
   property string _lastRaw: ""
+
+  // A hidden entry at the plugins root, not inside the plugin folder:
+  // PluginRegistry.localPluginIdForPath() ignores paths whose FIRST segment
+  // starts with ".", so writes here never trigger a shell plugin reload.
+  readonly property string notesPath: Quickshell.env("HOME") + "/.config/omarchy/plugins/.primo.widgets.notes.json"
 
   readonly property color themeColor: Color.bar.text
   // Foundational theme palette for "system"-colored widgets (muted ->
@@ -188,7 +199,7 @@ Item {
           }
         }
       }
-      var directWidgets = ["clock", "date", "cava", "steam"]
+      var directWidgets = ["clock", "date", "cava", "steam", "stickyNotes"]
       for (var dw = 0; dw < directWidgets.length; dw++) {
         var wName = directWidgets[dw]
         if (parsed.hasOwnProperty(wName) && parsed[wName] && typeof parsed[wName] === "object" && !parsed[wName].hasOwnProperty("widgets")) {
@@ -381,5 +392,15 @@ Item {
 
       }
     }
+  }
+
+  // Notes own their surfaces (they need keyboard focus and a bar-respecting
+  // exclusion zone), but share this host's config and output filter.
+  Widgets.StickyNotes {
+    noteScreens: root.widgetScreens
+    noteSettings: (root.settings.widgets && root.settings.widgets.stickyNotes)
+      ? root.settings.widgets.stickyNotes
+      : root.defaults.widgets.stickyNotes
+    notesPath: root.notesPath
   }
 }

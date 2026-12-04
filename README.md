@@ -12,6 +12,7 @@ Desktop widgets for [Omarchy](https://omarchy.org/) that render **behind all ope
 | **Date** | Full date line (`Monday, August 27`) | disabled |
 | **Cava** | Round (radial) audio visualizer powered by `cava` — system audio, hides when idle | disabled |
 | **Steam** | Capsule-art grid of recently played Steam games — local files only, click to launch | disabled |
+| **Sticky notes** | Markdown notes pinned to the desktop — edit, drag, resize, checklists | enabled |
 
 All text widgets share one bottom-layer surface per output.
 
@@ -190,6 +191,69 @@ Bottom-left below the clock:
 ```
 
 
+### Sticky notes (`widgets.stickyNotes`)
+
+Markdown sticky notes pinned to the desktop. Each configured output gets its
+own bottom-layer surface, masked to the notes on it, so the rest of the desktop
+stays click-through. Notes honour `workspace` like the other widgets — a note
+scoped to workspace 8 disappears on the others, and takes its input mask with
+it. Notes are created from the `+` button in a note header; hiding the whole
+board is a config flag. There is no bar icon.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `true` | Show/hide the note board |
+| `workspace` | `"all"` | Same matching rules as the other widgets |
+| `hidden` | `false` | Hide all notes without deleting them (reload in ~2s) |
+| `alwaysOnTop` | `false` | `true` uses `WlrLayer.Top` so notes sit above windows |
+
+The notes themselves live in the hidden file
+`~/.config/omarchy/plugins/.primo.widgets.notes.json`, as a flat array:
+
+| Key | Description |
+|-----|-------------|
+| `id` | Unique string id (`"n1"`, `"n2"`, … assigned on creation) |
+| `text` | Raw CommonMark markdown |
+| `x`, `y` | Position in the screen's usable area, i.e. below the bar |
+| `w`, `h` | Size in px (minimum 180×120) |
+| `color` | Palette index 0–6: yellow, green, pink, purple, blue, gray, charcoal |
+| `screen` | Output name; if that output is gone or not in `outputs`, the note falls back to the first configured output |
+
+In-note controls:
+
+| | |
+|---|---|
+| Edit | Click the note body |
+| Render | Click away, or `Esc` |
+| Tick a box | Click ☐ / ☑ in the rendered view |
+| Move | Drag the header — across configured monitors too |
+| Move monitor | `◀` / `▶` in the header (hidden at the ends) |
+| Resize | Drag the corner grip |
+| Colour | `●` cycles the palette |
+| New note | `+` in the header |
+| Cheat sheet | `?` drops a note listing the syntax |
+| Delete | `✕` — twice within 3s if the note has text |
+
+Bodies are CommonMark rendered by Qt: headings, **bold**, *italic*, `code`,
+quotes, tables, lists, links. Checklists are `- [ ]` / `- [x]`, and ticking a
+box in the rendered view rewrites the markdown underneath. Only `http`,
+`https`, `mailto` and `file` links open.
+
+Notes are written to `.primo.widgets.notes.json` about 400ms after the last
+change. It is hidden and sits at the **plugins root**, not inside the plugin
+folder: Omarchy's shell watches that directory and reloads every plugin on a
+visible write, so writing notes into `config.json` used to bounce the whole
+shell on every drag. The watcher ignores entries whose first path segment is
+hidden, which is why this file lives one level up. The write itself goes to a
+hidden `.primo.widgets.notes.json.tmp` and is then `mv`-ed into place — Qt's
+`atomicWrites` uses a visible `#…` temp name, which *does* trigger the watcher,
+so it is deliberately not used here.
+
+The plugin owns `.primo.widgets.notes.json` while running, so changes made by hand are
+picked up on the next shell restart — stop the shell before editing it. On
+first run, a blank note is created so there is something to click. Behaviour
+settings in `config.json` still hot-reload in ~2s.
+
 ### Examples
 
 Clock everywhere, but only show the Steam row on workspace 8 — which need not
@@ -236,6 +300,8 @@ primo.widgets/
     Date.qml
     Cava.qml         # cava-powered round audio visualizer
     Steam.qml        # recent-games capsule grid (uses steam_recent.py)
+    StickyNotes.qml  # markdown sticky notes + their own layer surfaces
+    StickyNotesModel.js  # markdown/checklist + screen math (from Omasticky)
   fonts/
   config.json
   manifest.json
@@ -250,5 +316,6 @@ primo.widgets/
 ## License
 
 - Plugin code: [MIT](LICENSE)
+- Sticky notes: adapted from [Omasticky](https://github.com/huligabuliga/Omasticky) © Jonas Clausen, MIT (`widgets/StickyNotes.qml`, `widgets/StickyNotesModel.js`)
 - Bundled Inter font: [SIL OFL 1.1](fonts/OFL.txt)
 - Bundled Plus Jakarta Sans font: [SIL OFL 1.1](fonts/PlusJakartaSans-OFL.txt)
