@@ -52,6 +52,20 @@
       "sensitivity": 75,
       "ringPulse": 0.25
     },
+    "powerFlow": {
+      "enabled": true,
+      "workspace": "all",
+      "xRatio": 0.5,
+      "yRatio": 0.2,
+      "width": 560,
+      "height": 360,
+      "opacity": 0.9,
+      "fontFamily": "",
+      "color": "",
+      "reduceMotion": false,
+      "showDetails": false,
+      "collectorPath": ""
+    },
     "steam": {
       "enabled": true,
       "workspace": "8",

@@ -75,6 +75,20 @@ Item {
         sensitivity: 100,
         ringPulse: 1.0
       },
+      powerFlow: {
+        enabled: true,
+        workspace: "all",
+        xRatio: 0.5,
+        yRatio: 0.20,
+        width: 560,
+        height: 360,
+        opacity: 0.9,
+        fontFamily: "",
+        color: "",
+        reduceMotion: false,
+        showDetails: false,
+        collectorPath: ""
+      },
       steam: {
         enabled: false,
         workspace: "all",
@@ -199,7 +213,7 @@ Item {
           }
         }
       }
-      var directWidgets = ["clock", "date", "cava", "steam", "stickyNotes"]
+      var directWidgets = ["clock", "date", "cava", "powerFlow", "steam", "stickyNotes"]
       for (var dw = 0; dw < directWidgets.length; dw++) {
         var wName = directWidgets[dw]
         if (parsed.hasOwnProperty(wName) && parsed[wName] && typeof parsed[wName] === "object" && !parsed[wName].hasOwnProperty("widgets")) {
@@ -373,6 +387,18 @@ Item {
           themePalette: root.themePalette
           visible: widgetSettings.enabled === true
             && root.visibleOnWorkspace(widgetSettings, panel.activeWorkspace)
+        }
+
+        // Same: Power Flow sizes/positions itself from config + ratios.
+        // workspaceVisible is mirrored into the widget so its collector stops
+        // when the dashboard is hidden by a workspace rule.
+        Widgets.PowerFlow {
+          widgetSettings: (root.settings.widgets && root.settings.widgets.powerFlow) ? root.settings.widgets.powerFlow : root.defaults.widgets.powerFlow
+          themeColor: root.themeColor
+          themePalette: root.themePalette
+          visible: widgetSettings.enabled === true
+            && root.visibleOnWorkspace(widgetSettings, panel.activeWorkspace)
+          workspaceVisible: root.visibleOnWorkspace(widgetSettings, panel.activeWorkspace)
         }
 
         // Same: Steam sizes/positions itself from tile metrics + ratios.

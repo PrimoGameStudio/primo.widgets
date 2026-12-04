@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "primo.primowidgets",
   "name": "PrimoWidgets",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "author": "primo",
-  "description": "Desktop widgets on the bottom layer — clock, date, cava, steam, and markdown sticky notes.",
+  "description": "Desktop widgets on the bottom layer — clock, date, cava, power flow, steam, and markdown sticky notes.",
   "kinds": ["service"],
   "keepLoaded": true,
   "entryPoints": {

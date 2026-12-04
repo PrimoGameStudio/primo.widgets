@@ -11,6 +11,7 @@ Desktop widgets for [Omarchy](https://omarchy.org/) that render **behind all ope
 | **Clock** | Large time display with 12h/24h, seconds, theme-aware color | enabled |
 | **Date** | Full date line (`Monday, August 27`) | disabled |
 | **Cava** | Round (radial) audio visualizer powered by `cava` — system audio, hides when idle | disabled |
+| **Power Flow** | Animated live component power-flow dashboard (source hub, watts, component tiles, energy cords) | enabled |
 | **Steam** | Capsule-art grid of recently played Steam games — local files only, click to launch | disabled |
 | **Sticky notes** | Markdown notes pinned to the desktop — edit, drag, resize, checklists | enabled |
 
@@ -47,7 +48,7 @@ Primary config: `~/.config/omarchy/plugins/primo.widgets/config.json` (symlinked
 
 ### Per-widget (`widgets.clock` / `widgets.date`)
 
-Accepted by every widget (`clock`, `date`, `cava`, `steam`), so it is listed once here rather than repeated in each table.
+Accepted by every widget (`clock`, `date`, `cava`, `powerFlow`, `steam`), so it is listed once here rather than repeated in each table.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -113,6 +114,46 @@ Enable centered below the clock:
 {
   "widgets": {
     "cava": { "enabled": true, "xRatio": 0.5, "yRatio": 0.5, "size": 280, "bars": 48 }
+  }
+}
+```
+
+### Power Flow (`widgets.powerFlow`)
+
+An always-visible desktop version of the Omarchy Power Flow dashboard. A
+source hub feeds CPU, GPU, RAM, and disk tiles through animated cords whose
+speed and thickness track each component's share of power. The `~` prefix
+marks estimated watts; exact hardware readings are unprefixed. Theme-aware
+colors follow the active Omarchy palette.
+
+The collector is a bundled static Go binary (amd64 + arm64) in `bin/`, vendored
+from [Omarchy Power Flow](https://github.com/bjornramberg/omarchy-power-flow)
+v1.1.1 — no separate plugin install, no network, no elevated privileges. It
+runs only while the widget is visible (enabled and on a matching workspace),
+and reappears with a LIVE/STALE/RETRYING/ERROR status rather than silently
+showing stale numbers. Verification hashes are in `bin/SHA256SUMS`.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `true` | Show/hide the dashboard |
+| `workspace` | `"all"` | Same matching rules as the other widgets |
+| `xRatio` | `0.5` | Horizontal center 0–1 |
+| `yRatio` | `0.2` | Vertical center 0–1 |
+| `width` | `560` | Widget width px (≥320) |
+| `height` | `360` | Widget height px (≥240); fonts and tiles scale with it |
+| `opacity` | `0.9` | 0–1 |
+| `fontFamily` | `""` | `""`=Inter, `"system"`=platform, or family |
+| `color` | `""` | `""`=bar text, or CSS color for foreground |
+| `reduceMotion` | `false` | Stop cord packets and tile pulses |
+| `showDetails` | `false` | Show draw source, model, uncertainty, and top-process lines on tiles |
+| `collectorPath` | `""` | `""`=bundled `bin/omarchy-power-flow`; override with a custom launcher |
+
+Top-center, compact, no animation:
+
+```json
+{
+  "widgets": {
+    "powerFlow": { "enabled": true, "yRatio": 0.18, "width": 460, "height": 300, "reduceMotion": true }
   }
 }
 ```
@@ -299,12 +340,17 @@ primo.widgets/
     Clock.qml
     Date.qml
     Cava.qml         # cava-powered round audio visualizer
+    PowerFlow.qml    # power dashboard (renderer)
+    PowerFlowSource.qml  # collector process + telemetry state
+    PowerFlowCord.qml    # animated Bezier cords
     Steam.qml        # recent-games capsule grid (uses steam_recent.py)
     StickyNotes.qml  # markdown sticky notes + their own layer surfaces
     StickyNotesModel.js  # markdown/checklist + screen math (from Omasticky)
   fonts/
+  bin/               # vendored power-flow collector + SHA256SUMS
   config.json
   manifest.json
+  THIRD_PARTY_LICENSES.md
 ```
 
 `DesktopClock.qml` remains as deprecated shim.
@@ -317,5 +363,6 @@ primo.widgets/
 
 - Plugin code: [MIT](LICENSE)
 - Sticky notes: adapted from [Omasticky](https://github.com/huligabuliga/Omasticky) © Jonas Clausen, MIT (`widgets/StickyNotes.qml`, `widgets/StickyNotesModel.js`)
+- Power Flow: adapted from [Omarchy Power Flow](https://github.com/bjornramberg/omarchy-power-flow) © Björn Ramberg, MIT (`widgets/PowerFlow*.qml`, `bin/`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)
 - Bundled Inter font: [SIL OFL 1.1](fonts/OFL.txt)
 - Bundled Plus Jakarta Sans font: [SIL OFL 1.1](fonts/PlusJakartaSans-OFL.txt)
