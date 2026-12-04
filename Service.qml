@@ -124,6 +124,18 @@ Item {
         workspace: "all",
         hidden: false,
         alwaysOnTop: false
+      },
+      terminal: {
+        enabled: true,
+        workspace: "all",
+        xRatio: 0.5,
+        yRatio: 0.5,
+        width: 800,
+        height: 400,
+        opacity: 0.9,
+        shell: "",
+        fontFamily: "monospace",
+        fontSize: 14
       }
     }
   })
@@ -213,7 +225,7 @@ Item {
           }
         }
       }
-      var directWidgets = ["clock", "date", "cava", "powerFlow", "steam", "stickyNotes"]
+      var directWidgets = ["clock", "date", "cava", "powerFlow", "steam", "stickyNotes", "terminal"]
       for (var dw = 0; dw < directWidgets.length; dw++) {
         var wName = directWidgets[dw]
         if (parsed.hasOwnProperty(wName) && parsed[wName] && typeof parsed[wName] === "object" && !parsed[wName].hasOwnProperty("widgets")) {
@@ -414,6 +426,17 @@ Item {
           workspaceVisible: root.visibleOnWorkspace(widgetSettings, panel.activeWorkspace)
           onWorkspaceVisibleChanged: Qt.callLater(steamWidget.syncTargets)
           onClickTargetsChanged: panel.steamTiles = clickTargets
+        }
+
+        // Terminal widget - shares the surface but renders its own rect.
+        // Visibility and PTY lifecycle are gated by workspaceVisible.
+        Widgets.Terminal {
+          widgetSettings: (root.settings.widgets && root.settings.widgets.terminal) ? root.settings.widgets.terminal : root.defaults.widgets.terminal
+          themeColor: root.themeColor
+          themePalette: root.themePalette
+          visible: widgetSettings.enabled === true
+            && root.visibleOnWorkspace(widgetSettings, panel.activeWorkspace)
+          workspaceVisible: root.visibleOnWorkspace(widgetSettings, panel.activeWorkspace)
         }
 
       }

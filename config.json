@@ -91,6 +91,18 @@
       "workspace": "all",
       "hidden": false,
       "alwaysOnTop": false
+    },
+    "terminal": {
+      "enabled": true,
+      "workspace": "all",
+      "xRatio": 0.5,
+      "yRatio": 0.5,
+      "width": 800,
+      "height": 400,
+      "opacity": 0.9,
+      "shell": "",
+      "fontFamily": "monospace",
+      "fontSize": 14
     }
   }
 }

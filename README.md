@@ -12,6 +12,7 @@ Desktop widgets for [Omarchy](https://omarchy.org/) that render **behind all ope
 | **Date** | Full date line (`Monday, August 27`) | disabled |
 | **Cava** | Round (radial) audio visualizer powered by `cava` — system audio, hides when idle | disabled |
 | **Power Flow** | Animated live component power-flow dashboard (source hub, watts, component tiles, energy cords) | enabled |
+| **Terminal** | Interactive terminal emulator (PTY + shell, libghostty-vt rendering) | enabled |
 | **Steam** | Capsule-art grid of recently played Steam games — local files only, click to launch | disabled |
 | **Sticky notes** | Markdown notes pinned to the desktop — edit, drag, resize, checklists | enabled |
 
@@ -48,7 +49,7 @@ Primary config: `~/.config/omarchy/plugins/primo.widgets/config.json` (symlinked
 
 ### Per-widget (`widgets.clock` / `widgets.date`)
 
-Accepted by every widget (`clock`, `date`, `cava`, `powerFlow`, `steam`), so it is listed once here rather than repeated in each table.
+Accepted by every widget (`clock`, `date`, `cava`, `powerFlow`, `steam`, `terminal`), so it is listed once here rather than repeated in each table.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -157,6 +158,47 @@ Top-center, compact, no animation:
   }
 }
 ```
+
+### Terminal (`widgets.terminal`)
+
+An interactive terminal emulator widget rendered on the desktop layer. A PTY
+runs your shell (`$SHELL` by default, or a custom `shell` command), and the
+terminal state is rendered with libghostty-vt for accurate VT emulation,
+colors, and styles.
+
+The widget uses click-to-focus input: clicking the pane gives it keyboard
+focus, and keystrokes are only delivered while focused. When unfocused or
+hidden by a workspace rule, the PTY stops producing output but the shell
+session remains alive.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `true` | Show/hide the terminal |
+| `workspace` | `"all"` | Same matching rules as the other widgets |
+| `xRatio` | `0.5` | Horizontal center 0–1 |
+| `yRatio` | `0.5` | Vertical center 0–1 |
+| `width` | `800` | Widget width px (≥200) |
+| `height` | `400` | Widget height px (≥100) |
+| `opacity` | `0.9` | 0–1 |
+| `shell` | `""` | `""`=`$SHELL`, or a custom shell command |
+| `fontFamily` | `"monospace"` | Font family for terminal text |
+| `fontSize` | `14` | Font size in pixels |
+
+Centered on the desktop:
+
+```json
+{
+  "widgets": {
+    "terminal": { "enabled": true, "xRatio": 0.5, "yRatio": 0.5, "width": 900, "height": 500 }
+  }
+}
+```
+
+The terminal widget requires the `Primo.Terminal` C++ QML plugin to be
+built and importable. Set `QML2_IMPORT_PATH` to include the plugin's `qml/`
+directory (e.g. `QML2_IMPORT_PATH="$HOME/.config/omarchy/plugins/primo.widgets/terminal/qml"`)
+before launching the Omarchy shell, or install the module to a location in
+Qt's default import path.
 
 ### Steam (`widgets.steam`)
 
@@ -346,6 +388,17 @@ primo.widgets/
     Steam.qml        # recent-games capsule grid (uses steam_recent.py)
     StickyNotes.qml  # markdown sticky notes + their own layer surfaces
     StickyNotesModel.js  # markdown/checklist + screen math (from Omasticky)
+    Terminal.qml     # terminal emulator widget (uses Primo.Terminal plugin)
+  terminal/          # C++ QML plugin (Primo.Terminal) + vendored libghostty-vt
+    CMakeLists.txt
+    src/
+      terminalitem.h
+      terminalitem.cpp
+    vendor/          # vendored libghostty-vt static lib + headers
+      libghostty-vt.a
+      include/ghostty/vt/*.h
+      SHA256SUMS
+    qml/Primo/Terminal/  # built QML module output (qmldir, plugin .so, etc.)
   fonts/
   bin/               # vendored power-flow collector + SHA256SUMS
   config.json
