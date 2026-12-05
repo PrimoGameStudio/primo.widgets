@@ -56,7 +56,7 @@ Item {
       id: 0,
       title: "Terminal",
       panes: [
-        { shell: root.shell, fontFamily: root.fontFamily, fontSize: root.fontSize,
+        { enabled: true, shell: root.shell, fontFamily: root.fontFamily, fontSize: root.fontSize,
           lineHeight: root.lineHeight, padding: root.padding,
           cursorStyle: root.cursorStyle, cursorBlink: root.cursorBlink }
       ]
@@ -105,7 +105,7 @@ Item {
       settings: root.activePanes.length > 0 ? root.activePanes[0] : {}
       themeColor: root.themeColor
       themePalette: root.themePalette
-      workspaceVisible: root.enabled
+      workspaceVisible: root.workspaceVisible
       onFocusRequested: {
         root.focusedPane = terminal
       }
@@ -336,7 +336,7 @@ Item {
       id: newId,
       title: "Terminal " + (newId + 1),
       panes: [
-        { shell: root.shell, fontFamily: root.fontFamily, fontSize: root.fontSize,
+        { enabled: true, shell: root.shell, fontFamily: root.fontFamily, fontSize: root.fontSize,
           lineHeight: root.lineHeight, padding: root.padding,
           cursorStyle: root.cursorStyle, cursorBlink: root.cursorBlink }
       ]
@@ -354,6 +354,7 @@ Item {
       var base = panes[0]
       var newPanes = panes.slice()
       newPanes.push({
+        enabled: true,
         shell: base.shell, fontFamily: base.fontFamily, fontSize: base.fontSize,
         lineHeight: base.lineHeight, padding: base.padding,
         cursorStyle: base.cursorStyle, cursorBlink: base.cursorBlink
