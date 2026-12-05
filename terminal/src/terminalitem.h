@@ -62,6 +62,12 @@ class TerminalItem : public QQuickPaintedItem {
   Q_PROPERTY(bool newOutputPending READ newOutputPending NOTIFY newOutputPendingChanged)
   // True when a non-empty text selection is active.
   Q_PROPERTY(bool hasSelection READ hasSelection NOTIFY selectionChanged)
+  // Find-in-terminal: whether a search needle is currently set.
+  Q_PROPERTY(bool searchActive READ searchActive NOTIFY searchChanged)
+  // Find-in-terminal: total matches on the active screen (incl. scrollback).
+  Q_PROPERTY(int searchTotalMatches READ searchTotalMatches NOTIFY searchChanged)
+  // Find-in-terminal: index of the selected match (newest=0).
+  Q_PROPERTY(int searchSelectedIndex READ searchSelectedIndex NOTIFY searchChanged)
 
 public:
   explicit TerminalItem(QQuickItem *parent = nullptr);
@@ -123,11 +129,18 @@ signals:
   void scrollMaxChanged();
   void newOutputPendingChanged();
   void selectionChanged();
+  void searchChanged();
+  // Emitted when the user presses Ctrl+F while the pane has focus.
+  void findRequested();
 
 public slots:
-  // Input - called from QML
-  void keyPress(int key, int mods, bool pressed, bool repeat);
-  void keyRelease(int key, int mods, bool pressed);
+  // Input - called from QML (key events flow through keyPressEvent/
+  // keyReleaseEvent overrides, not these slots).
+  // Find-in-terminal
+  void setSearchNeedle(const QString &needle);
+  void searchNext();
+  void searchPrev();
+  void clearSearch();
   void mousePress(qreal x, qreal y, int button, int mods);
   void mouseRelease(qreal x, qreal y, int button, int mods);
   void mouseMove(qreal x, qreal y, int buttons, int mods);
@@ -150,11 +163,15 @@ public slots:
   int scrollMax() const;
   bool newOutputPending() const { return m_newOutputPending; }
   bool hasSelection() const { return m_selecting; }
+  // Find-in-terminal accessors
+  bool searchActive() const { return m_searchActive; }
+  int searchTotalMatches() const { return m_searchTotalMatches; }
+  int searchSelectedIndex() const { return m_searchSelectedIndex; }
   void setTitleHeight(qreal height);
   qreal titleHeight() const { return m_headerHeight; }
 
   // Reset the terminal to its initial state (RIS / ESC c).
-  void reset();
+  Q_INVOKABLE void reset();
 
   // Exit status of the last shell process (-1 = still running / unknown).
   int exitCode() const { return m_exitCode; }
@@ -209,6 +226,14 @@ private:
   // Bell visual flash (BEL character received).
   QTimer m_bellTimer;
   bool m_bellFlash = false;
+
+  // Find-in-terminal state
+  GhosttySearch m_search = nullptr;
+  QTimer m_searchFeedTimer;
+  bool m_searchActive = false;
+  int m_searchTotalMatches = 0;
+  int m_searchSelectedIndex = 0;
+  QString m_searchNeedle;
 
   // Cached framebuffer: only dirty rows are redrawn into it each frame, then
   // it is blitted to the item. Keeps text from being erased between frames.
@@ -274,6 +299,9 @@ private:
   // Scrollback / rendering helpers
   void installTerminalCallbacks();
   static void bellCallback(GhosttyTerminal terminal, void *userdata);
+  static void titleChangedCallback(GhosttyTerminal terminal, void *userdata);
+  void driveSearch();                 // feed + tick the search once
+  void updateSearchFromState();       // refresh QML-exposed search state
   qreal scrollOffsetMax() const;
   bool linkUriAt(qreal x, qreal y, QString *uri) const;
 };

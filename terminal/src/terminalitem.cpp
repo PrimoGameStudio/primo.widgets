@@ -22,6 +22,8 @@
 #include <cstring>
 #include <cerrno>
 
+#include <ghostty/vt/search.h>
+
 int pty_open(int *master_fd, int *slave_fd, pid_t *pid, const char *shell) {
   int mfd = posix_openpt(O_RDWR | O_NOCTTY);
   if (mfd < 0) return -1;
@@ -107,6 +109,12 @@ TerminalItem::TerminalItem(QQuickItem *parent)
     update();
   });
 
+  m_searchFeedTimer.setInterval(50);
+  connect(&m_searchFeedTimer, &QTimer::timeout, this, &TerminalItem::driveSearch);
+
+  r = ghostty_search_new(nullptr, &m_search, m_terminal);
+  ghostty_check(r, "ghostty_search_new");
+
   installTerminalCallbacks();
 
   connect(this, &TerminalItem::enabledChanged, this, [this]() {
@@ -117,6 +125,7 @@ TerminalItem::TerminalItem(QQuickItem *parent)
 
 TerminalItem::~TerminalItem() {
   stop();
+  if (m_search) ghostty_search_free(m_search);
   if (m_terminal) ghostty_terminal_free(m_terminal);
   if (m_renderState) ghostty_render_state_free(m_renderState);
   if (m_keyEncoder) ghostty_key_encoder_free(m_keyEncoder);
@@ -267,7 +276,110 @@ void TerminalItem::reset() {
   newOutputPendingChanged();
   scrollOffsetChanged();
   scrollMaxChanged();
+  clearSearch();
   update();
+}
+
+void TerminalItem::setSearchNeedle(const QString &needle) {
+  if (!m_terminal || !m_search) return;
+  if (needle == m_searchNeedle) return;
+
+  m_searchNeedle = needle;
+
+  std::lock_guard<std::mutex> lock(m_terminalMutex);
+  QByteArray needleUtf8 = needle.toUtf8();
+  GhosttyString gstr = {reinterpret_cast<const uint8_t *>(needleUtf8.constData()),
+                        static_cast<size_t>(needleUtf8.size())};
+  ghostty_search_set(m_search, GHOSTTY_SEARCH_OPT_NEEDLE, &gstr);
+
+  // Prefer scrolling so a newly found match is visible.
+  GhosttySearchScroll scroll = GHOSTTY_SEARCH_SCROLL_IF_NEEDED;
+  ghostty_search_set(m_search, GHOSTTY_SEARCH_OPT_SELECT_SCROLL, &scroll);
+
+  m_searchFeedTimer.start();
+  driveSearch();
+  updateSearchFromState();
+}
+
+void TerminalItem::searchNext() {
+  if (!m_terminal || !m_search || m_searchNeedle.isEmpty()) return;
+  std::lock_guard<std::mutex> lock(m_terminalMutex);
+  ghostty_search_set(m_search, GHOSTTY_SEARCH_OPT_SELECT_NEXT, nullptr);
+  driveSearch();
+  updateSearchFromState();
+}
+
+void TerminalItem::searchPrev() {
+  if (!m_terminal || !m_search || m_searchNeedle.isEmpty()) return;
+  std::lock_guard<std::mutex> lock(m_terminalMutex);
+  ghostty_search_set(m_search, GHOSTTY_SEARCH_OPT_SELECT_PREV, nullptr);
+  driveSearch();
+  updateSearchFromState();
+}
+
+void TerminalItem::clearSearch() {
+  if (!m_search) return;
+  m_searchFeedTimer.stop();
+  m_searchNeedle.clear();
+  m_searchActive = false;
+  m_searchTotalMatches = 0;
+  m_searchSelectedIndex = 0;
+  std::lock_guard<std::mutex> lock(m_terminalMutex);
+  GhosttyString empty = {nullptr, 0};
+  ghostty_search_set(m_search, GHOSTTY_SEARCH_OPT_NEEDLE, &empty);
+  updateSearchFromState();
+  update();
+}
+
+void TerminalItem::driveSearch() {
+  if (!m_search || m_searchNeedle.isEmpty()) return;
+  GhosttySearchStatus status = GHOSTTY_SEARCH_STATUS_FEED_REQUIRED;
+  // Feed first so the search sees the latest terminal state, then tick until
+  // caught up or blocked on more feed. Each tick is bounded work.
+  std::lock_guard<std::mutex> lock(m_terminalMutex);
+  ghostty_search_feed(m_search);
+  for (int i = 0; i < 8 && status == GHOSTTY_SEARCH_STATUS_FEED_REQUIRED; ++i) {
+    ghostty_search_tick(m_search, &status);
+  }
+  // If still running, the timer will drive another tick next interval.
+  if (status == GHOSTTY_SEARCH_STATUS_RUNNING) {
+    m_searchFeedTimer.start();
+  } else {
+    m_searchFeedTimer.stop();
+  }
+  updateSearchFromState();
+}
+
+void TerminalItem::updateSearchFromState() {
+  if (!m_search) return;
+  bool wasActive = m_searchActive;
+  bool wasTotalChanged = false;
+
+  GhosttySearchStatus status = GHOSTTY_SEARCH_STATUS_COMPLETE;
+  ghostty_search_get(m_search, GHOSTTY_SEARCH_DATA_STATUS, &status);
+  m_searchActive = !m_searchNeedle.isEmpty() && status != GHOSTTY_SEARCH_STATUS_COMPLETE;
+
+  size_t total = 0;
+  if (ghostty_search_get(m_search, GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &total) == GHOSTTY_SUCCESS) {
+    int newTotal = (int)total;
+    if (m_searchTotalMatches != newTotal) {
+      m_searchTotalMatches = newTotal;
+      wasTotalChanged = true;
+    }
+  }
+
+  size_t index = 0;
+  if (ghostty_search_get(m_search, GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &index) == GHOSTTY_SUCCESS) {
+    int newIndex = (int)index;
+    if (m_searchSelectedIndex != newIndex) {
+      m_searchSelectedIndex = newIndex;
+      update(); // repaint to move highlight
+    }
+  }
+
+  if (wasActive != m_searchActive || wasTotalChanged) {
+    searchChanged();
+  }
 }
 
 void TerminalItem::installTerminalCallbacks() {
@@ -275,6 +387,8 @@ void TerminalItem::installTerminalCallbacks() {
   ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_USERDATA, this);
   ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_BELL,
                        reinterpret_cast<const void *>(TerminalItem::bellCallback));
+  ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,
+                       reinterpret_cast<const void *>(TerminalItem::titleChangedCallback));
 }
 
 void TerminalItem::bellCallback(GhosttyTerminal terminal, void *userdata) {
@@ -284,6 +398,13 @@ void TerminalItem::bellCallback(GhosttyTerminal terminal, void *userdata) {
   // The callback fires on an arbitrary (terminal-internal) thread; marshal to
   // the GUI thread before touching Qt state.
   QMetaObject::invokeMethod(self, "bellFlash", Qt::QueuedConnection);
+}
+
+void TerminalItem::titleChangedCallback(GhosttyTerminal terminal, void *userdata) {
+  Q_UNUSED(terminal);
+  auto *self = static_cast<TerminalItem *>(userdata);
+  if (!self) return;
+  QMetaObject::invokeMethod(self, [self]() { self->readTitle(); }, Qt::QueuedConnection);
 }
 
 void TerminalItem::onCursorBlink() {
@@ -342,6 +463,13 @@ void TerminalItem::start() {
   GhosttyResult r = ghostty_terminal_new(nullptr, &m_terminal, m_cols, m_rows);
   if (r != GHOSTTY_SUCCESS) { setError("failed to create terminal"); return; }
 
+  // The search is bound to the terminal; rebind it to the new one.
+  if (m_search) ghostty_search_free(m_search);
+  m_search = nullptr;
+  r = ghostty_search_new(nullptr, &m_search, m_terminal);
+  ghostty_check(r, "ghostty_search_new");
+  clearSearch();
+
   ghostty_check(ghostty_render_state_new(nullptr, &m_renderState), "ghostty_render_state_new");
   ghostty_check(ghostty_key_encoder_new(nullptr, &m_keyEncoder), "ghostty_key_encoder_new");
   ghostty_check(ghostty_mouse_encoder_new(nullptr, &m_mouseEncoder), "ghostty_mouse_encoder_new");
@@ -386,6 +514,7 @@ void TerminalItem::start() {
 void TerminalItem::stop() {
   m_cursorTimer.stop();
   m_bellTimer.stop();
+  m_searchFeedTimer.stop();
   m_bellFlash = false;
   if (!m_running) return;
   m_running = false;
@@ -819,6 +948,55 @@ void TerminalItem::paint(QPainter *painter) {
 
   painter->drawImage(0, 0, m_frame);
 
+  // Search match highlights: draw a dim rect over each viewport match, and a
+  // brighter outline around the currently selected match.
+  if (m_search && !m_searchNeedle.isEmpty()) {
+    GhosttySelectionBuffer buf = {};
+    buf.ptr = nullptr;
+    buf.cap = 0;
+    if (ghostty_search_get(m_search, GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &buf) == GHOSTTY_OUT_OF_SPACE && buf.len > 0) {
+      QVector<GhosttySelection> matches(buf.len);
+      buf.ptr = matches.data();
+      buf.cap = buf.len;
+      buf.len = 0;
+      if (ghostty_search_get(m_search, GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &buf) == GHOSTTY_SUCCESS) {
+        QColor hl = m_foreground;
+        hl.setAlphaF(0.3);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(hl);
+        for (size_t i = 0; i < buf.len; ++i) {
+          const GhosttySelection &sel = buf.ptr[i];
+          int x0 = qMin(sel.start.x, sel.end.x);
+          int x1 = qMax(sel.start.x, sel.end.x);
+          int y0 = qMin(sel.start.y, sel.end.y);
+          int y1 = qMax(sel.start.y, sel.end.y);
+          QRectF highlight(
+              m_padding + x0 * m_cellWidth,
+              m_padding + m_headerHeight + y0 * m_cellHeight,
+              (x1 - x0 + 1) * m_cellWidth,
+              y1 > y0 ? (y1 - y0 + 1) * m_cellHeight : m_cellHeight);
+          painter->drawRoundedRect(highlight, 2, 2);
+        }
+      }
+    }
+    // Selected match: brighter outline.
+    GhosttySelection sel = {};
+    if (ghostty_search_get(m_search, GHOSTTY_SEARCH_DATA_SELECTED_MATCH, &sel) == GHOSTTY_SUCCESS) {
+      int x0 = qMin(sel.start.x, sel.end.x);
+      int x1 = qMax(sel.start.x, sel.end.x);
+      int y0 = qMin(sel.start.y, sel.end.y);
+      int y1 = qMax(sel.start.y, sel.end.y);
+      QRectF selRect(
+          m_padding + x0 * m_cellWidth,
+          m_padding + m_headerHeight + y0 * m_cellHeight,
+          (x1 - x0 + 1) * m_cellWidth,
+          y1 > y0 ? (y1 - y0 + 1) * m_cellHeight : m_cellHeight);
+      painter->setPen(m_foreground);
+      painter->setBrush(Qt::NoBrush);
+      painter->drawRoundedRect(selRect, 2, 2);
+    }
+  }
+
   if (m_bellFlash) {
     painter->setPen(Qt::NoPen);
     painter->fillRect(rect, QColor(255, 255, 255, 60));
@@ -962,22 +1140,18 @@ void TerminalItem::keyPressEvent(QKeyEvent *event) {
     }
   }
 
+  // Ctrl+F opens the find bar instead of being sent to the PTY.
+  if ((mods & 2) && event->key() == Qt::Key_F) {
+    Q_EMIT findRequested();
+    return;
+  }
+
   encodeKey(event->key(), printableKeyText(event->key(), event->text()), mods, true);
 }
 
 void TerminalItem::keyReleaseEvent(QKeyEvent *event) {
   encodeKey(event->key(), printableKeyText(event->key(), event->text()),
             qtModsToBits(event->modifiers()), false);
-}
-
-void TerminalItem::keyPress(int key, int mods, bool pressed, bool repeat) {
-  Q_UNUSED(repeat);
-  encodeKey(key, printableKeyText(key, QString()), mods, pressed);
-}
-
-void TerminalItem::keyRelease(int key, int mods, bool pressed) {
-  Q_UNUSED(pressed);
-  encodeKey(key, printableKeyText(key, QString()), mods, false);
 }
 
 void TerminalItem::encodeKey(int key, const QString &text, int mods, bool pressed) {
@@ -1312,7 +1486,25 @@ void TerminalItem::mouseWheel(qreal x, qreal y, qreal deltaX, qreal deltaY) {
   if (!m_running) return;
   if (deltaY == 0) return;
   int mods = qtModsToBits(QGuiApplication::keyboardModifiers());
-  if (mods & 1) { // Shift + wheel: scroll the scrollback viewport.
+
+  // Determine whether the running app has asked for mouse tracking. When it
+  // has, wheel events belong to the app; otherwise they scroll our scrollback.
+  bool appHasTracking = false;
+  {
+    std::lock_guard<std::mutex> lock(m_terminalMutex);
+    GhosttyMouseTrackingMode tracking = GHOSTTY_MOUSE_TRACKING_NONE;
+    ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &tracking);
+    appHasTracking = tracking != GHOSTTY_MOUSE_TRACKING_NONE;
+  }
+
+  if (mods & 1) { // Shift + wheel: always scroll the scrollback viewport.
+    const int lines = qMin(5, qMax(1, qAbs((int)deltaY / 120))) * 3;
+    scrollViewport(deltaY < 0 ? -lines : lines);
+    return;
+  }
+  if (!appHasTracking) {
+    // Plain wheel scrolls the scrollback viewport by default (most shells and
+    // apps ignore mouse buttons 4/5, so sending them does nothing useful).
     const int lines = qMin(5, qMax(1, qAbs((int)deltaY / 120))) * 3;
     scrollViewport(deltaY < 0 ? -lines : lines);
     return;

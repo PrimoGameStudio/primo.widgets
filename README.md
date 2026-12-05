@@ -177,11 +177,15 @@ inverse, underline, strikethrough, overline, 256-color). Text selection works
 by dragging (double-click for word, triple-click for line); `Ctrl+Shift+C`
 copies to both the clipboard and the primary selection, `Ctrl+Shift+V`
 pastes, and middle-click pastes the primary selection. When the shell exits,
-a one-click restart appears showing the exit code or signal.
+a one-click restart appears showing the exit code or signal. A one-click
+`Reset` button (RIS / `ESC c`) appears alongside Restart when the shell has
+exited, and `reset` is also invokable from the C++ plugin.
 
 Scrollback: `Shift+PageUp`/`Shift+PageDown` and `Shift+wheel` scroll the
-viewport back into history; any keypress returns to the bottom. A scrollbar on
-the right edge shows the scrollback position (drag the thumb or click the
+viewport back into history; any keypress returns to the bottom. Plain wheel
+scrolls the scrollback by default (unless the running app has enabled mouse
+tracking, in which case wheel events go to the app). A scrollbar on the
+right edge shows the scrollback position (drag the thumb or click the
 track to jump); when scrolled up and new output arrives, a "New output"
 indicator appears in the bottom-right — click it to jump back to the bottom.
 The cursor blinks only while the pane is focused. Received `BEL` characters
@@ -192,6 +196,12 @@ the program instead of copying. `Ctrl+Shift+C` copies to both the clipboard
 and the primary selection, `Ctrl+Shift+V` pastes, and middle-click pastes the
 primary selection; a brief "Copied" toast confirms each copy. When the shell
 exits, a one-click restart appears showing the exit code or signal.
+
+Find-in-terminal: `Ctrl+F` opens a find bar (also dismiss with `Esc`). Search
+covers the visible screen and scrollback, case-insensitive for ASCII letters,
+and highlights all matches with the current match outlined. Use the ▼/▲
+buttons to jump to the next/previous match; the viewport scrolls to bring each
+match into view.
 
 | Key | Default | Description |
 |-----|---------|-------------|

@@ -16,6 +16,17 @@ Item {
 
   signal focusRequested()
 
+  // Keyboard shortcuts: Esc hides the find bar / clears search.
+  // Ctrl+F is intercepted in C++ (keyPressEvent) and emitted as findRequested().
+  Keys.enabled: true
+  Keys.onPressed: {
+    if (event.key === Qt.Key_Escape && root.findVisible) {
+      event.accepted = true
+      root.findVisible = false
+      terminal.clearSearch()
+    }
+  }
+
   readonly property bool enabled: widgetSettings.enabled === true
   readonly property real xRatio: (typeof widgetSettings.xRatio === "number") ? widgetSettings.xRatio : 0.5
   readonly property real yRatio: (typeof widgetSettings.yRatio === "number") ? widgetSettings.yRatio : 0.5
@@ -42,11 +53,15 @@ Item {
   property bool copyToastVisible: false
   property string copyToastText: "Copied"
 
+  // Find-in-terminal overlay.
+  property bool findVisible: false
+  property string findText: ""
+
   // Height reserved at the top of the pane for the optional OSC-title header,
   // so terminal rendering never overlaps it.
-  readonly real titleHeight: (root.showTitle && terminal && terminal.title.length > 0)
+  readonly property real titleHeight: ((root.showTitle && terminal && terminal.title.length > 0)
     ? Math.max(9, root.fontSize - 3) + 6
-    : 0
+    : 0)
 
   width: widgetWidth
   height: widgetHeight
@@ -169,23 +184,47 @@ Item {
           font.family: root.fontFamily
           font.pixelSize: Math.max(11, root.fontSize)
         }
-        Rectangle {
-          width: 90
-          height: 30
-          radius: 5
-          color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
-          Text {
-            anchors.centerIn: parent
-            text: "Restart"
-            color: root.themePalette.length > 0 ? root.themePalette[0] : "#1e1e2e"
-            font.family: root.fontFamily
-            font.pixelSize: Math.max(10, root.fontSize - 2)
+        Row {
+          anchors.horizontalCenter: parent.horizontalCenter
+          spacing: 12
+          Rectangle {
+            width: 90
+            height: 30
+            radius: 5
+            color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
+            Text {
+              anchors.centerIn: parent
+              text: "Restart"
+              color: root.themePalette.length > 0 ? root.themePalette[0] : "#1e1e2e"
+              font.family: root.fontFamily
+              font.pixelSize: Math.max(10, root.fontSize - 2)
+            }
+            MouseArea {
+              anchors.fill: parent
+              onClicked: {
+                terminal.restart()
+                root.focusRequested()
+              }
+            }
           }
-          MouseArea {
-            anchors.fill: parent
-            onClicked: {
-              terminal.restart()
-              root.focusRequested()
+          Rectangle {
+            width: 90
+            height: 30
+            radius: 5
+            color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
+            Text {
+              anchors.centerIn: parent
+              text: "Reset"
+              color: root.themePalette.length > 0 ? root.themePalette[0] : "#1e1e2e"
+              font.family: root.fontFamily
+              font.pixelSize: Math.max(10, root.fontSize - 2)
+            }
+            MouseArea {
+              anchors.fill: parent
+              onClicked: {
+                terminal.reset()
+                root.focusRequested()
+              }
             }
           }
         }
@@ -340,6 +379,108 @@ Item {
       root.copyToastVisible = true
       root.copyToastTimer.restart()
     }
+
+    onSearchChanged: {
+      root.findText = terminal.searchActive ? root.findText : ""
+    }
+
+    onFindRequested: {
+      root.findVisible = true
+      findInput.focus = true
+    }
+  }
+
+// Find bar overlay - appears on Ctrl+F, Esc to hide.
+Rectangle {
+  id: findBar
+  anchors.horizontalCenter: parent.horizontalCenter
+  anchors.top: parent.top
+  anchors.topMargin: 10
+  visible: root.findVisible
+  width: 320
+  height: 30
+  radius: 6
+  color: "#000000"
+  opacity: 0.85
+  Behavior on opacity { NumberAnimation { duration: 150 } }
+
+  Row {
+    anchors.centerIn: parent
+    spacing: 6
+
+    TextInput {
+      id: findInput
+      width: 200
+      height: 24
+      text: root.findText
+      font.family: root.fontFamily
+      font.pixelSize: Math.max(10, root.fontSize - 2)
+      color: "#ffffff"
+      onTextChanged: {
+        root.findText = text
+        terminal.setSearchNeedle(text)
+      }
+      Keys.onReturnPressed: terminal.setSearchNeedle(text)
+      Keys.onPressed: {
+        if (event.key === Qt.Key_Escape) {
+          event.accepted = true
+          root.findVisible = false
+          terminal.clearSearch()
+        }
+      }
+    }
+
+    // Next match button
+    Rectangle {
+      id: findNext
+      width: 30
+      height: 24
+      radius: 4
+      color: terminal.searchActive ? (root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor) : "#444444"
+      opacity: terminal.searchActive ? 0.8 : 0.4
+      Text {
+        anchors.centerIn: parent
+        text: "▼"
+        color: "#000000"
+        font.pixelSize: 12
+      }
+      MouseArea {
+        anchors.fill: parent
+        enabled: terminal.searchActive
+        onClicked: terminal.searchNext()
+      }
+    }
+
+    // Previous match button
+    Rectangle {
+      id: findPrev
+      width: 30
+      height: 24
+      radius: 4
+      color: terminal.searchActive ? (root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor) : "#444444"
+      opacity: terminal.searchActive ? 0.8 : 0.4
+      Text {
+        anchors.centerIn: parent
+        text: "▲"
+        color: "#000000"
+        font.pixelSize: 12
+      }
+      MouseArea {
+        anchors.fill: parent
+        enabled: terminal.searchActive
+        onClicked: terminal.searchPrev()
+      }
+    }
+
+    Text {
+      text: terminal.searchActive
+        ? (terminal.searchSelectedIndex + 1) + " of " + terminal.searchTotalMatches
+        : ""
+      color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
+      font.family: root.fontFamily
+      font.pixelSize: Math.max(9, root.fontSize - 3)
+      opacity: 0.8
+    }
   }
 }
 
@@ -349,4 +490,5 @@ Timer {
   interval: 1500
   repeat: false
   onTriggered: root.copyToastVisible = false
+}
 }
