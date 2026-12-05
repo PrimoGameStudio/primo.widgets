@@ -810,6 +810,11 @@ void TerminalItem::paint(QPainter *painter) {
     const qreal y = m_padding + rowY * m_cellHeight;
     int col = 0;
 
+    // Clear the entire row area before drawing cells. This ensures that
+    // rows that became empty (e.g. after `clear`) or rows where the column
+    // count decreased (e.g. after split panes) don't retain stale content.
+    fp.fillRect(m_padding, y, m_cols * m_cellWidth, m_cellHeight, m_background);
+
     ghostty_render_state_row_cells_next(cells);
     do {
       GhosttyCell raw = 0;
