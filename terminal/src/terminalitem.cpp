@@ -1112,6 +1112,14 @@ void TerminalItem::keyPressEvent(QKeyEvent *event) {
     return;
   }
 
+  // Ctrl+L clears the screen.
+  if ((mods & 2) && event->key() == Qt::Key_L) {
+    scrollToBottom();
+    const char clearSeq[] = "\033[2J\033[H"; // Erase display + cursor home
+    ptyWrite(clearSeq, sizeof(clearSeq) - 1);
+    return;
+  }
+
   encodeKey(event->key(), printableKeyText(event->key(), event->text()), mods, true);
 }
 
