@@ -139,8 +139,7 @@ Item {
         lineHeight: 1.0,
         padding: 8,
         cursorStyle: "",
-        cursorBlink: true,
-        showTitle: false
+        cursorBlink: true
       }
     }
   })

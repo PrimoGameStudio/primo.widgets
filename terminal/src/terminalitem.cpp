@@ -200,15 +200,6 @@ void TerminalItem::setPadding(int padding) {
   update();
 }
 
-void TerminalItem::setTitleHeight(qreal height) {
-  height = qMax(0.0, height);
-  if (qFuzzyCompare(m_headerHeight, height)) return;
-  m_headerHeight = height;
-  updateCellGeometry();
-  themeChanged();
-  update();
-}
-
 void TerminalItem::scrollViewport(int deltaRows) {
   if (!m_terminal) return;
   const qreal maxOff = scrollOffsetMax();
@@ -269,8 +260,6 @@ void TerminalItem::bellFlash() {
 void TerminalItem::reset() {
   if (!m_terminal) return;
   ghostty_terminal_reset(m_terminal);
-  m_title.clear();
-  titleChanged(m_title);
   m_scrollOffset = 0;
   m_newOutputPending = false;
   newOutputPendingChanged();
@@ -387,8 +376,6 @@ void TerminalItem::installTerminalCallbacks() {
   ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_USERDATA, this);
   ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_BELL,
                        reinterpret_cast<const void *>(TerminalItem::bellCallback));
-  ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,
-                       reinterpret_cast<const void *>(TerminalItem::titleChangedCallback));
 }
 
 void TerminalItem::bellCallback(GhosttyTerminal terminal, void *userdata) {
@@ -398,13 +385,6 @@ void TerminalItem::bellCallback(GhosttyTerminal terminal, void *userdata) {
   // The callback fires on an arbitrary (terminal-internal) thread; marshal to
   // the GUI thread before touching Qt state.
   QMetaObject::invokeMethod(self, "bellFlash", Qt::QueuedConnection);
-}
-
-void TerminalItem::titleChangedCallback(GhosttyTerminal terminal, void *userdata) {
-  Q_UNUSED(terminal);
-  auto *self = static_cast<TerminalItem *>(userdata);
-  if (!self) return;
-  QMetaObject::invokeMethod(self, [self]() { self->readTitle(); }, Qt::QueuedConnection);
 }
 
 void TerminalItem::onCursorBlink() {
@@ -494,8 +474,6 @@ void TerminalItem::start() {
   if (m_selectionGesture) ghostty_selection_gesture_reset(m_selectionGesture, m_terminal);
   m_selecting = false;
   m_cursorPhase = true;
-  m_title.clear();
-  titleChanged(m_title);
   m_scrollOffset = 0;
   m_newOutputPending = false;
   newOutputPendingChanged();
@@ -618,7 +596,6 @@ void TerminalItem::ptyReaderLoop() {
       {
         std::lock_guard<std::mutex> lock(m_terminalMutex);
         ghostty_terminal_vt_write(m_terminal, (const uint8_t *)buf, (size_t)n);
-        readTitle();
       }
       // New output while scrolled up means there's unread history.
       markNewOutput();
@@ -703,7 +680,7 @@ void TerminalItem::updateCellGeometry() {
 
   if (m_enabled && width() > 0 && height() > 0) {
     const qreal availW = qMax(1.0, width() - 2.0 * m_padding);
-    const qreal availH = qMax(1.0, height() - 2.0 * m_padding - m_headerHeight);
+    const qreal availH = qMax(1.0, height() - 2.0 * m_padding);
     int newCols = qMax(1, (int)(availW / m_cellWidth));
     int newRows = qMax(1, (int)(availH / m_cellHeight));
     resizeTerminal(newCols, newRows);
@@ -719,7 +696,7 @@ void TerminalItem::updateMouseEncoderSize() {
   size.cell_width = (uint32_t)qMax(0.0, m_cellWidth);
   size.cell_height = (uint32_t)qMax(0.0, m_cellHeight);
   size.padding_left = (uint32_t)m_padding;
-  size.padding_top = (uint32_t)(m_padding + m_headerHeight);
+  size.padding_top = (uint32_t)m_padding;
   ghostty_mouse_encoder_setopt(m_mouseEncoder, GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size);
 }
 
@@ -735,17 +712,6 @@ void TerminalItem::setProcessRunning(bool running) {
   m_processRunning = running;
   processRunningChanged();
   update();
-}
-
-void TerminalItem::readTitle() {
-  if (!m_terminal) return;
-  GhosttyString title = {nullptr, 0};
-  if (ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_TITLE, &title) != GHOSTTY_SUCCESS)
-    return;
-  const QString value = QString::fromUtf8((const char *)title.ptr, (int)title.len);
-  if (value == m_title) return;
-  m_title = value;
-  titleChanged(m_title);
 }
 
 static QColor ghosttyColorToQColor(const GhosttyColorRgb &color) {
@@ -839,7 +805,7 @@ void TerminalItem::paint(QPainter *painter) {
     ghostty_render_state_row_get(iter, GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y, &rowY);
     ghostty_render_state_row_get(iter, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells);
 
-    const qreal y = m_padding + m_headerHeight + rowY * m_cellHeight;
+    const qreal y = m_padding + rowY * m_cellHeight;
     int col = 0;
 
     ghostty_render_state_row_cells_next(cells);
@@ -972,7 +938,7 @@ void TerminalItem::paint(QPainter *painter) {
           int y1 = qMax(sel.start.y, sel.end.y);
           QRectF highlight(
               m_padding + x0 * m_cellWidth,
-              m_padding + m_headerHeight + y0 * m_cellHeight,
+              m_padding + y0 * m_cellHeight,
               (x1 - x0 + 1) * m_cellWidth,
               y1 > y0 ? (y1 - y0 + 1) * m_cellHeight : m_cellHeight);
           painter->drawRoundedRect(highlight, 2, 2);
@@ -988,7 +954,7 @@ void TerminalItem::paint(QPainter *painter) {
       int y1 = qMax(sel.start.y, sel.end.y);
       QRectF selRect(
           m_padding + x0 * m_cellWidth,
-          m_padding + m_headerHeight + y0 * m_cellHeight,
+          m_padding + y0 * m_cellHeight,
           (x1 - x0 + 1) * m_cellWidth,
           y1 > y0 ? (y1 - y0 + 1) * m_cellHeight : m_cellHeight);
       painter->setPen(m_foreground);
@@ -1021,7 +987,7 @@ void TerminalItem::paint(QPainter *painter) {
                                &ghostStyle);
 
       const QRectF cell(m_padding + cx * m_cellWidth,
-                        m_padding + m_headerHeight + cy * m_cellHeight,
+                        m_padding + cy * m_cellHeight,
                         m_cellWidth, m_cellHeight);
       bool hasCursorColor = false;
       GhosttyColorRgb cursorRgb = {0, 0, 0};
@@ -1248,7 +1214,7 @@ void TerminalItem::encodeKey(int key, const QString &text, int mods, bool presse
 
 bool TerminalItem::cellAt(qreal x, qreal y, uint16_t *col, uint32_t *row) const {
   const qreal cx = x - m_padding;
-  const qreal cy = y - m_padding - m_headerHeight;
+  const qreal cy = y - m_padding;
   if (cx < 0 || cy < 0 || m_cellWidth <= 0 || m_cellHeight <= 0) return false;
   const int c = (int)(cx / m_cellWidth);
   const int r = (int)(cy / m_cellHeight);

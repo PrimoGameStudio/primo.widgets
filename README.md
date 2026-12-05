@@ -219,7 +219,6 @@ match into view.
 | `padding` | `8` | Inner padding in px (0–64) |
 | `cursorStyle` | `""` | `""`=follow app, `bar`, `block`, `underline`, `hollow` |
 | `cursorBlink` | `true` | Blink the cursor when the app requests it |
-| `showTitle` | `false` | Show the shell's OSC title in a small header |
 
 Centered on the desktop:
 

@@ -47,7 +47,6 @@ Item {
     if (v === "hollow") return 3
     return -1 // follow the terminal's DECSCUSR
   }
-  readonly property bool showTitle: widgetSettings.showTitle === true
 
   // Copy toast: shown briefly when text is copied to the clipboard.
   property bool copyToastVisible: false
@@ -56,12 +55,6 @@ Item {
   // Find-in-terminal overlay.
   property bool findVisible: false
   property string findText: ""
-
-  // Height reserved at the top of the pane for the optional OSC-title header,
-  // so terminal rendering never overlaps it.
-  readonly property real titleHeight: ((root.showTitle && terminal && terminal.title.length > 0)
-    ? Math.max(9, root.fontSize - 3) + 6
-    : 0)
 
   width: widgetWidth
   height: widgetHeight
@@ -83,7 +76,6 @@ Item {
     foreground: root.themePalette.length > 1 ? root.themePalette[1] : root.themeColor
     background: root.themePalette.length > 0 ? root.themePalette[0] : "#1e1e2e"
     opacity: root.opacityVal
-    titleHeight: root.titleHeight
     lineHeight: root.lineHeight
     padding: root.padding
     cursorStyle: root.cursorStyle
@@ -129,22 +121,6 @@ Item {
       border.color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
       opacity: 0.75
       visible: terminal.focused
-    }
-
-    // Optional title bar from the shell's OSC title sequences.
-    Text {
-      visible: root.showTitle && terminal.title.length > 0
-      anchors.left: parent.left
-      anchors.leftMargin: root.padding + 4
-      anchors.top: parent.top
-      anchors.topMargin: 2
-      text: terminal.title
-      color: root.themePalette.length > 1 ? root.themePalette[1] : root.themeColor
-      opacity: 0.7
-      font.family: root.fontFamily
-      font.pixelSize: Math.max(9, root.fontSize - 3)
-      elide: Text.ElideRight
-      width: parent.width - 2 * (root.padding + 4)
     }
 
     // Surface backend errors instead of silently painting a blank panel.

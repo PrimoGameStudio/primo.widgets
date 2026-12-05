@@ -46,13 +46,11 @@ class TerminalItem : public QQuickPaintedItem {
   Q_PROPERTY(int cols READ cols NOTIFY geometryChangedSignal)
   Q_PROPERTY(int rows READ rows NOTIFY geometryChangedSignal)
   Q_PROPERTY(QString lastError READ lastError NOTIFY errorChanged)
-  Q_PROPERTY(QString title READ title NOTIFY titleChanged)
   Q_PROPERTY(bool processRunning READ isProcessRunning NOTIFY processRunningChanged)
   Q_PROPERTY(int cursorStyle READ cursorStyle WRITE setCursorStyle NOTIFY themeChanged)
   Q_PROPERTY(bool cursorBlink READ cursorBlink WRITE setCursorBlink NOTIFY themeChanged)
   Q_PROPERTY(qreal lineHeight READ lineHeight WRITE setLineHeight NOTIFY themeChanged)
   Q_PROPERTY(int padding READ padding WRITE setPadding NOTIFY themeChanged)
-  Q_PROPERTY(qreal titleHeight READ titleHeight WRITE setTitleHeight NOTIFY themeChanged)
   Q_PROPERTY(int exitCode READ exitCode NOTIFY exitCodeChanged)
   // Scrollback viewport position (rows scrolled up from the bottom, 0 = at bottom).
   Q_PROPERTY(int scrollOffset READ scrollOffset NOTIFY scrollOffsetChanged)
@@ -101,7 +99,6 @@ public:
   int rows() const { return m_rows; }
 
   QString lastError() const { return m_lastError; }
-  QString title() const { return m_title; }
   bool isProcessRunning() const { return m_processRunning; }
 
   int cursorStyle() const { return m_cursorStyle; }
@@ -121,7 +118,6 @@ signals:
   void focusedChanged();
   void geometryChangedSignal();
   void errorChanged();
-  void titleChanged(const QString &title);
   void processRunningChanged();
   void copied(const QString &text);
   void exitCodeChanged();
@@ -167,8 +163,6 @@ public slots:
   bool searchActive() const { return m_searchActive; }
   int searchTotalMatches() const { return m_searchTotalMatches; }
   int searchSelectedIndex() const { return m_searchSelectedIndex; }
-  void setTitleHeight(qreal height);
-  qreal titleHeight() const { return m_headerHeight; }
 
   // Reset the terminal to its initial state (RIS / ESC c).
   Q_INVOKABLE void reset();
@@ -198,7 +192,6 @@ private:
   bool m_enabled;
   bool m_focused;
   QString m_lastError;
-  QString m_title;
   bool m_processRunning;
 
   int m_cursorStyle = -1; // -1 = follow terminal DECSCUSR
@@ -244,9 +237,6 @@ private:
   int m_scrollOffset = 0;
   // True when new PTY output arrived while the viewport is scrolled up.
   bool m_newOutputPending = false;
-  // Height reserved at the top of the pane for an optional title header, so
-  // terminal rendering starts below it and never overlaps it.
-  qreal m_headerHeight = 0;
   // Exit status of the last shell process: >=0 exit code, <0 = -signal, -1 = unknown/still running.
   int m_exitCode = -1;
 
@@ -288,7 +278,6 @@ private:
   void dragSelection(qreal x, qreal y);
   void endSelection();
   bool cellAt(qreal x, qreal y, uint16_t *col, uint32_t *row) const;
-  void readTitle();
   void setProcessRunning(bool running);
 
   // New-output tracking: mark pending output when scrolled up, clear on scroll
@@ -299,7 +288,6 @@ private:
   // Scrollback / rendering helpers
   void installTerminalCallbacks();
   static void bellCallback(GhosttyTerminal terminal, void *userdata);
-  static void titleChangedCallback(GhosttyTerminal terminal, void *userdata);
   void driveSearch();                 // feed + tick the search once
   void updateSearchFromState();       // refresh QML-exposed search state
   qreal scrollOffsetMax() const;
