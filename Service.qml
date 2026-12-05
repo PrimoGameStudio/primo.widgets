@@ -135,7 +135,12 @@ Item {
         opacity: 0.9,
         shell: "",
         fontFamily: "monospace",
-        fontSize: 14
+        fontSize: 14,
+        lineHeight: 1.0,
+        padding: 8,
+        cursorStyle: "",
+        cursorBlink: true,
+        showTitle: false
       }
     }
   })

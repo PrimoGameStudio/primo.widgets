@@ -6,10 +6,15 @@
 #include <QDebug>
 #include <QWindow>
 #include <QKeyEvent>
+#include <QClipboard>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QDateTime>
 
 #include <unistd.h>
 #include <stdlib.h>
 #include <pty.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -60,6 +65,7 @@ TerminalItem::TerminalItem(QQuickItem *parent)
   , m_opacity(1.0)
   , m_enabled(false)
   , m_focused(false)
+  , m_processRunning(false)
   , m_cols(0)
   , m_rows(0)
   , m_cellWidth(0)
@@ -88,6 +94,21 @@ TerminalItem::TerminalItem(QQuickItem *parent)
   r = ghostty_mouse_encoder_new(nullptr, &m_mouseEncoder);
   ghostty_check(r, "ghostty_mouse_encoder_new");
 
+  r = ghostty_selection_gesture_new(nullptr, &m_selectionGesture);
+  ghostty_check(r, "ghostty_selection_gesture_new");
+
+  m_cursorTimer.setInterval(500);
+  connect(&m_cursorTimer, &QTimer::timeout, this, &TerminalItem::onCursorBlink);
+
+  m_bellTimer.setSingleShot(true);
+  m_bellTimer.setInterval(120);
+  connect(&m_bellTimer, &QTimer::timeout, this, [this]() {
+    m_bellFlash = false;
+    update();
+  });
+
+  installTerminalCallbacks();
+
   connect(this, &TerminalItem::enabledChanged, this, [this]() {
     if (m_enabled) start();
     else stop();
@@ -100,6 +121,7 @@ TerminalItem::~TerminalItem() {
   if (m_renderState) ghostty_render_state_free(m_renderState);
   if (m_keyEncoder) ghostty_key_encoder_free(m_keyEncoder);
   if (m_mouseEncoder) ghostty_mouse_encoder_free(m_mouseEncoder);
+  if (m_selectionGesture) ghostty_selection_gesture_free(m_selectionGesture, m_terminal);
 }
 
 void TerminalItem::setShell(const QString &shell) {
@@ -108,10 +130,18 @@ void TerminalItem::setShell(const QString &shell) {
   shellChanged();
 }
 
+QFont TerminalItem::terminalFont() const {
+  QFont font(m_fontFamily);
+  // config.json documents fontSize in *pixels*, not points.
+  font.setPixelSize(qMax(6, qRound(m_fontSize)));
+  font.setStyleHint(QFont::Monospace, QFont::PreferDefault);
+  return font;
+}
+
 void TerminalItem::setFontFamily(const QString &family) {
   if (m_fontFamily == family) return;
   m_fontFamily = family;
-  m_font = QFont(family, m_fontSize);
+  m_font = terminalFont();
   updateCellGeometry();
   themeChanged();
   update();
@@ -120,9 +150,144 @@ void TerminalItem::setFontFamily(const QString &family) {
 void TerminalItem::setFontSize(qreal size) {
   if (qFuzzyCompare(m_fontSize, size)) return;
   m_fontSize = size;
-  m_font = QFont(m_fontFamily, size);
+  m_font = terminalFont();
   updateCellGeometry();
   themeChanged();
+  update();
+}
+
+void TerminalItem::setCursorStyle(int style) {
+  if (m_cursorStyle == style) return;
+  m_cursorStyle = style;
+  themeChanged();
+  update();
+}
+
+void TerminalItem::setCursorBlink(bool blink) {
+  if (m_cursorBlink == blink) return;
+  m_cursorBlink = blink;
+  m_cursorTimer.stop();
+  m_cursorPhase = true;
+  if (blink && m_running && m_enabled) m_cursorTimer.start();
+  themeChanged();
+  update();
+}
+
+void TerminalItem::setLineHeight(qreal height) {
+  if (qFuzzyCompare(m_lineHeight, height)) return;
+  m_lineHeight = qBound(0.8, height, 3.0);
+  updateCellGeometry();
+  themeChanged();
+  update();
+}
+
+void TerminalItem::setPadding(int padding) {
+  padding = qBound(0, padding, 64);
+  if (m_padding == padding) return;
+  m_padding = padding;
+  updateCellGeometry();
+  updateMouseEncoderSize();
+  themeChanged();
+  update();
+}
+
+void TerminalItem::setTitleHeight(qreal height) {
+  height = qMax(0.0, height);
+  if (qFuzzyCompare(m_headerHeight, height)) return;
+  m_headerHeight = height;
+  updateCellGeometry();
+  themeChanged();
+  update();
+}
+
+void TerminalItem::scrollViewport(int deltaRows) {
+  if (!m_terminal) return;
+  const qreal maxOff = scrollOffsetMax();
+  m_scrollOffset = (int)qBound<qreal>(0.0, (qreal)m_scrollOffset - deltaRows, maxOff);
+  GhosttyTerminalScrollViewport behavior = {};
+  behavior.tag = GHOSTTY_SCROLL_VIEWPORT_DELTA;
+  behavior.value.delta = (intptr_t)deltaRows;
+  ghostty_terminal_scroll_viewport(m_terminal, behavior);
+  scrollOffsetChanged();
+  scrollMaxChanged();
+  if (m_scrollOffset == 0) clearNewOutput();
+}
+
+void TerminalItem::scrollToBottom() {
+  if (!m_terminal) return;
+  m_scrollOffset = 0;
+  GhosttyTerminalScrollViewport behavior = {};
+  behavior.tag = GHOSTTY_SCROLL_VIEWPORT_BOTTOM;
+  ghostty_terminal_scroll_viewport(m_terminal, behavior);
+  scrollOffsetChanged();
+  scrollMaxChanged();
+  clearNewOutput();
+}
+
+qreal TerminalItem::scrollOffsetMax() const {
+  if (!m_terminal) return 0;
+  GhosttyTerminalScrollbar sb = {};
+  if (ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &sb) != GHOSTTY_SUCCESS)
+    return 0;
+  if (sb.total >= sb.len) return (qreal)(sb.total - sb.len);
+  return 0;
+}
+
+int TerminalItem::scrollMax() const {
+  return (int)scrollOffsetMax();
+}
+
+void TerminalItem::markNewOutput() {
+  if (m_scrollOffset > 0 && !m_newOutputPending) {
+    m_newOutputPending = true;
+    newOutputPendingChanged();
+  }
+}
+
+void TerminalItem::clearNewOutput() {
+  if (m_newOutputPending) {
+    m_newOutputPending = false;
+    newOutputPendingChanged();
+  }
+}
+
+void TerminalItem::bellFlash() {
+  m_bellFlash = true;
+  m_bellTimer.start();
+  update();
+}
+
+void TerminalItem::reset() {
+  if (!m_terminal) return;
+  ghostty_terminal_reset(m_terminal);
+  m_title.clear();
+  titleChanged(m_title);
+  m_scrollOffset = 0;
+  m_newOutputPending = false;
+  newOutputPendingChanged();
+  scrollOffsetChanged();
+  scrollMaxChanged();
+  update();
+}
+
+void TerminalItem::installTerminalCallbacks() {
+  if (!m_terminal) return;
+  ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_USERDATA, this);
+  ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_BELL,
+                       reinterpret_cast<const void *>(TerminalItem::bellCallback));
+}
+
+void TerminalItem::bellCallback(GhosttyTerminal terminal, void *userdata) {
+  Q_UNUSED(terminal);
+  auto *self = static_cast<TerminalItem *>(userdata);
+  if (!self) return;
+  // The callback fires on an arbitrary (terminal-internal) thread; marshal to
+  // the GUI thread before touching Qt state.
+  QMetaObject::invokeMethod(self, "bellFlash", Qt::QueuedConnection);
+}
+
+void TerminalItem::onCursorBlink() {
+  m_cursorPhase = !m_cursorPhase;
   update();
 }
 
@@ -197,30 +362,77 @@ void TerminalItem::start() {
   int flags = fcntl(m_ptyMasterFd, F_GETFL, 0);
   fcntl(m_ptyMasterFd, F_SETFL, flags | O_NONBLOCK);
 
+  updateMouseEncoderSize();
+  if (m_selectionGesture) ghostty_selection_gesture_reset(m_selectionGesture, m_terminal);
+  m_selecting = false;
+  m_cursorPhase = true;
+  m_title.clear();
+  titleChanged(m_title);
+  m_scrollOffset = 0;
+  m_newOutputPending = false;
+  newOutputPendingChanged();
+  scrollOffsetChanged();
+  scrollMaxChanged();
+  m_exitCode = -1;
+  exitCodeChanged();
+  setProcessRunning(true);
+  installTerminalCallbacks();
+  if (m_cursorBlink) m_cursorTimer.start();
+
   m_running = true;
   m_readerThread = std::thread(&TerminalItem::ptyReaderLoop, this);
 }
 
 void TerminalItem::stop() {
+  m_cursorTimer.stop();
+  m_bellTimer.stop();
+  m_bellFlash = false;
   if (!m_running) return;
   m_running = false;
 
-  if (m_readerThread.joinable()) {
-    int fd;
-    {
-      std::lock_guard<std::mutex> lock(m_ptyMutex);
-      fd = m_ptyMasterFd;
-      m_ptyMasterFd = -1;
+  // Wake up / stop the reader thread: close the master fd so the shell on the
+  // slave side gets hung up (SIGHUP / EIO) and the blocked poll/read returns.
+  int fd;
+  {
+    std::lock_guard<std::mutex> lock(m_ptyMutex);
+    fd = m_ptyMasterFd;
+    m_ptyMasterFd = -1;
+  }
+  if (fd >= 0) close(fd);
+
+  if (m_readerThread.joinable()) m_readerThread.join();
+
+  // Reap the shell process, capturing its exit status.
+  bool reaped = false;
+  int status = -1;
+  {
+    std::lock_guard<std::mutex> lock(m_ptyMutex);
+    if (m_ptyPid > 0) {
+      kill(m_ptyPid, SIGTERM);
+      // Give the shell a short window to exit on its own.
+      int waited = 0;
+      while (waitpid(m_ptyPid, &status, WNOHANG) == 0 && waited < 100) {
+        usleep(10000); // 10 ms
+        waited++;
+      }
+      if (waitpid(m_ptyPid, &status, WNOHANG) == 0) {
+        // Still alive -> terminate forcefully, then block until reaped.
+        kill(m_ptyPid, SIGKILL);
+        waitpid(m_ptyPid, &status, 0);
+      }
+      m_ptyPid = -1;
+      reaped = true;
     }
-    if (fd >= 0) close(fd);
-    m_readerThread.join();
   }
 
-  if (m_ptyPid > 0) {
-    kill(m_ptyPid, SIGTERM);
-    int status;
-    waitpid(m_ptyPid, &status, WNOHANG);
-    m_ptyPid = -1;
+  if (reaped) {
+    if (WIFEXITED(status))
+      m_exitCode = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status))
+      m_exitCode = -WTERMSIG(status); // negative = killed by signal
+    else
+      m_exitCode = -1;
+    exitCodeChanged();
   }
 
   m_ptyMasterFd = -1;
@@ -241,6 +453,8 @@ void TerminalItem::stop() {
     ghostty_mouse_encoder_free(m_mouseEncoder);
     m_mouseEncoder = nullptr;
   }
+
+  setProcessRunning(false);
 }
 
 void TerminalItem::ptyReaderLoop() {
@@ -253,20 +467,67 @@ void TerminalItem::ptyReaderLoop() {
     }
     if (fd < 0) break;
 
+    // Block until data is available instead of busy-polling with usleep().
+    // A 100 ms timeout bounds how quickly m_running / fd changes are observed.
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, 100);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0) continue; // timeout: loop and re-check m_running / fd
+    if (!(pfd.revents & POLLIN)) {
+      // Hangup or error on the master fd -> the shell has gone away.
+      break;
+    }
+
     ssize_t n = read(fd, buf, sizeof(buf));
     if (n > 0) {
       {
         std::lock_guard<std::mutex> lock(m_terminalMutex);
         ghostty_terminal_vt_write(m_terminal, (const uint8_t *)buf, (size_t)n);
+        readTitle();
       }
+      // New output while scrolled up means there's unread history.
+      markNewOutput();
       // The GUI paint thread owns render-state updates and row iteration;
       // asking it to repaint here is enough (no cross-thread render-state
       // access, which would race with paint).
       QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
     } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+      // End of stream or a fatal read error: the shell has exited.
+      // Reap it (if not already reaped by stop()) and record the exit status.
+      int status = -1;
+      {
+        std::lock_guard<std::mutex> lock(m_ptyMutex);
+        if (m_ptyPid > 0) {
+          int waited = 0;
+          while (waitpid(m_ptyPid, &status, WNOHANG) == 0 && waited < 100) {
+            usleep(10000); // 10 ms
+            waited++;
+          }
+          if (waitpid(m_ptyPid, &status, WNOHANG) == 0) {
+            // Process may still be briefly alive; don't block the reader
+            // thread indefinitely. stop() will finish the teardown.
+          } else {
+            m_ptyPid = -1;
+            if (WIFEXITED(status))
+              m_exitCode = WEXITSTATUS(status);
+            else if (WIFSIGNALED(status))
+              m_exitCode = -WTERMSIG(status);
+            else
+              m_exitCode = -1;
+            exitCodeChanged();
+          }
+        }
+      }
+      QMetaObject::invokeMethod(this, [this]() { setProcessRunning(false); },
+                                Qt::QueuedConnection);
       break;
     }
-    usleep(1000);
   }
   m_running = false;
 }
@@ -306,15 +567,31 @@ void TerminalItem::resizeTerminal(int cols, int rows) {
 }
 
 void TerminalItem::updateCellGeometry() {
+  m_font = terminalFont();
   QFontMetricsF fm(m_font);
-  m_cellWidth = qMax(4.0, fm.horizontalAdvance(QLatin1Char('x')) * 1.15);
-  m_cellHeight = qMax(8.0, fm.lineSpacing());
+  m_cellWidth = qMax(4.0, fm.horizontalAdvance(QLatin1Char('M')));
+  m_cellHeight = qMax(8.0, fm.lineSpacing() * m_lineHeight);
 
   if (m_enabled && width() > 0 && height() > 0) {
-    int newCols = qMax(1, (int)(width() / m_cellWidth));
-    int newRows = qMax(1, (int)(height() / m_cellHeight));
+    const qreal availW = qMax(1.0, width() - 2.0 * m_padding);
+    const qreal availH = qMax(1.0, height() - 2.0 * m_padding - m_headerHeight);
+    int newCols = qMax(1, (int)(availW / m_cellWidth));
+    int newRows = qMax(1, (int)(availH / m_cellHeight));
     resizeTerminal(newCols, newRows);
   }
+  updateMouseEncoderSize();
+}
+
+void TerminalItem::updateMouseEncoderSize() {
+  if (!m_mouseEncoder) return;
+  GhosttyMouseEncoderSize size = {};
+  size.screen_width = (uint32_t)qMax(0.0, width() - 2.0 * m_padding);
+  size.screen_height = (uint32_t)qMax(0.0, height() - 2.0 * m_padding);
+  size.cell_width = (uint32_t)qMax(0.0, m_cellWidth);
+  size.cell_height = (uint32_t)qMax(0.0, m_cellHeight);
+  size.padding_left = (uint32_t)m_padding;
+  size.padding_top = (uint32_t)(m_padding + m_headerHeight);
+  ghostty_mouse_encoder_setopt(m_mouseEncoder, GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size);
 }
 
 void TerminalItem::clearError() { m_lastError.clear(); errorChanged(); }
@@ -324,42 +601,96 @@ void TerminalItem::setError(const QString &err) {
   errorChanged();
 }
 
+void TerminalItem::setProcessRunning(bool running) {
+  if (m_processRunning == running) return;
+  m_processRunning = running;
+  processRunningChanged();
+  update();
+}
+
+void TerminalItem::readTitle() {
+  if (!m_terminal) return;
+  GhosttyString title = {nullptr, 0};
+  if (ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_TITLE, &title) != GHOSTTY_SUCCESS)
+    return;
+  const QString value = QString::fromUtf8((const char *)title.ptr, (int)title.len);
+  if (value == m_title) return;
+  m_title = value;
+  titleChanged(m_title);
+}
+
 static QColor ghosttyColorToQColor(const GhosttyColorRgb &color) {
   return QColor(color.r, color.g, color.b);
 }
 
-void TerminalItem::paint(QPainter *painter) {
-  painter->setOpacity(m_opacity);
+static QColor ghosttyStyleColorToQColor(const GhosttyStyleColor &color,
+                                        const GhosttyColorRgb palette[256],
+                                        const QColor &fallback) {
+  if (color.tag == GHOSTTY_STYLE_COLOR_RGB)
+    return QColor(color.value.rgb.r, color.value.rgb.g, color.value.rgb.b);
+  if (color.tag == GHOSTTY_STYLE_COLOR_PALETTE && color.value.palette < 256)
+    return ghosttyColorToQColor(palette[color.value.palette]);
+  return fallback;
+}
 
+static void drawDecoration(QPainter *p, const QRectF &r, const QColor &color, int kind) {
+  if (kind == 0 /* none */) return;
+  p->setPen(color);
+  if (kind == 2 /* double */) {
+    p->drawLine(r.left(), r.bottom() - 1, r.right(), r.bottom() - 1);
+    p->drawLine(r.left(), r.bottom() - 4, r.right(), r.bottom() - 4);
+  } else if (kind == 3 /* curly */) {
+    // Approximate a curly underline with a short zig-zag.
+    QPointF prev(r.left(), r.bottom() - 2);
+    for (qreal x = r.left() + r.width() / 6; x <= r.right() + 0.1; x += r.width() / 6) {
+      const QPointF next(x, r.bottom() - (int(qRound(x / (r.width() / 6))) % 2 ? 4 : 1));
+      p->drawLine(prev, next);
+      prev = next;
+    }
+  } else {
+    p->drawLine(r.left(), r.bottom() - 2, r.right(), r.bottom() - 2);
+  }
+}
+
+void TerminalItem::paint(QPainter *painter) {
+  const QRectF rect = boundingRect();
   if (!m_enabled || !m_terminal || !m_renderState) {
-    painter->fillRect(boundingRect(), m_background);
+    painter->fillRect(rect, m_background);
     if (!m_lastError.isEmpty()) {
       painter->setPen(m_foreground);
-      painter->drawText(boundingRect(), Qt::AlignCenter, m_lastError);
+      painter->drawText(rect, Qt::AlignCenter, m_lastError);
     }
     return;
   }
 
-  painter->fillRect(boundingRect(), m_background);
-
+  painter->fillRect(rect, m_background);
   if (m_cols <= 0 || m_rows <= 0 || m_cellWidth <= 0 || m_cellHeight <= 0) return;
 
-  // Update render state from terminal. The GUI thread is the only caller of
-  // update/iterate, so the snapshot stays valid while we draw this frame.
+  // Only the GUI thread updates/iterates the render state, so the snapshot is
+  // stable while we draw this frame.
   {
     std::lock_guard<std::mutex> lock(m_terminalMutex);
     ghostty_render_state_update(m_renderState, m_terminal);
   }
 
-  // The row iterator must be allocated first and then populated by the render
-  // state; ghostty_render_state_get() does not allocate it. Passing a null
-  // handle returns GHOSTTY_INVALID_VALUE, which used to make paint() bail
-  // before drawing any cells.
+  const QSize size = rect.size().toSize();
+  bool fullRedraw = (m_frame.size() != size);
+  if (fullRedraw) {
+    m_frame = QImage(size, QImage::Format_ARGB32_Premultiplied);
+    m_frame.fill(m_background);
+  }
+
+  GhosttyRenderStateDirty dirty = GHOSTTY_RENDER_STATE_DIRTY_FULL;
+  ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty);
+  const bool redrawAll = fullRedraw || dirty != GHOSTTY_RENDER_STATE_DIRTY_PARTIAL;
+
+  GhosttyColorRgb palette[256] = {};
+  ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_COLOR_PALETTE, &palette);
+
   GhosttyRenderStateRowIterator iter = nullptr;
   GhosttyResult r = ghostty_render_state_row_iterator_new(nullptr, &iter);
   if (r != GHOSTTY_SUCCESS || !iter) return;
-  r = ghostty_render_state_get(
-    m_renderState, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &iter);
+  r = ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &iter);
   if (r != GHOSTTY_SUCCESS) {
     ghostty_render_state_row_iterator_free(iter);
     return;
@@ -368,93 +699,189 @@ void TerminalItem::paint(QPainter *painter) {
   GhosttyRenderStateRowCells cells = nullptr;
   ghostty_render_state_row_cells_new(nullptr, &cells);
 
-  QFont font(m_fontFamily, m_fontSize);
+  QPainter fp(&m_frame);
+  fp.setFont(terminalFont());
+  fp.setRenderHint(QPainter::TextAntialiasing, true);
 
-  // Redraw every row each frame. QQuickPaintedItem repaints from scratch, so
-  // skipping clean rows would erase previously drawn text on frames where no
-  // new PTY data arrived (the render state's dirty flags are already cleared).
-  while (ghostty_render_state_row_iterator_next(iter)) {
-    // Get row viewport y position
+  uint16_t dirtyRow = 0;
+  while (redrawAll ? ghostty_render_state_row_iterator_next(iter)
+                   : ghostty_render_state_row_iterator_next_dirty(iter, &dirtyRow)) {
     int rowY = 0;
     ghostty_render_state_row_get(iter, GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y, &rowY);
-
-    // Populate cells for this row
     ghostty_render_state_row_get(iter, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells);
 
-    qreal y = rowY * m_cellHeight;
+    const qreal y = m_padding + m_headerHeight + rowY * m_cellHeight;
     int col = 0;
 
-    // Iterate cells in this row
     ghostty_render_state_row_cells_next(cells);
     do {
-      // Get cell text (UTF-8)
-      GhosttyBuffer buf = {nullptr, 0, 0};
-      uint8_t textBuf[32];
-      buf.ptr = textBuf;
-      buf.cap = sizeof(textBuf);
-      ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &buf);
+      GhosttyCell raw = 0;
+      ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw);
+      bool hasLink = false;
+      ghostty_cell_get(raw, GHOSTTY_CELL_DATA_HAS_HYPERLINK, &hasLink);
+      GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
+      ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &wide);
+      const int span = (wide == GHOSTTY_CELL_WIDE_WIDE) ? 2 : 1;
 
-      if (buf.len == 0) {
-        col++;
+      const qreal x = m_padding + col * m_cellWidth;
+      const QRectF cellRect(x, y, span * m_cellWidth, m_cellHeight);
+      fp.fillRect(cellRect, m_background);
+
+      if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GHOSTTY_CELL_WIDE_SPACER_HEAD) {
+        col += span;
+        if (!ghostty_render_state_row_cells_next(cells)) break;
         continue;
       }
 
-      QString text = QString::fromUtf8((const char *)textBuf, buf.len);
+      // Grow the grapheme buffer only when a cluster is longer than the
+      // stack buffer, so long emoji/ZWJ sequences are never truncated.
+      uint8_t smallBuf[64];
+      GhosttyBuffer buf = {smallBuf, sizeof(smallBuf), 0};
+      GhosttyResult gr = ghostty_render_state_row_cells_get(
+          cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &buf);
+      QByteArray owned;
+      if (gr == GHOSTTY_OUT_OF_SPACE && buf.len > 0) {
+        owned.resize((int)buf.len);
+        buf.ptr = (uint8_t *)owned.data();
+        buf.cap = (size_t)owned.size();
+        gr = ghostty_render_state_row_cells_get(
+            cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &buf);
+      }
+      if (gr != GHOSTTY_SUCCESS || buf.len == 0) {
+        col += span;
+        if (!ghostty_render_state_row_cells_next(cells)) break;
+        continue;
+      }
+      const QString text = QString::fromUtf8((const char *)buf.ptr, (int)buf.len);
 
-      // Get cell style
       GhosttyStyle style;
       ghostty_style_default(&style);
       ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style);
 
-      // Get colors (may return GHOSTTY_INVALID_VALUE for default cells)
-      GhosttyColorRgb fgColor = {0, 0, 0};
-      GhosttyColorRgb bgColor = {0, 0, 0};
-      bool hasFg = (ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &fgColor) == GHOSTTY_SUCCESS);
-      bool hasBg = (ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bgColor) == GHOSTTY_SUCCESS);
+      GhosttyColorRgb fg = {0, 0, 0};
+      GhosttyColorRgb bg = {0, 0, 0};
+      const bool hasFg = ghostty_render_state_row_cells_get(
+          cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &fg) == GHOSTTY_SUCCESS;
+      const bool hasBg = ghostty_render_state_row_cells_get(
+          cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg) == GHOSTTY_SUCCESS;
 
-      QColor cellBg = hasBg ? ghosttyColorToQColor(bgColor) : m_background;
-      QColor cellFg = hasFg ? ghosttyColorToQColor(fgColor) : m_foreground;
+      QColor cellBg = hasBg ? ghosttyColorToQColor(bg) : m_background;
+      QColor cellFg = hasFg ? ghosttyColorToQColor(fg) : m_foreground;
 
       bool selected = false;
-      ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED, &selected);
+      ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED,
+                                         &selected);
+      if (style.inverse) qSwap(cellFg, cellBg);
+      if (selected) qSwap(cellFg, cellBg);
+      if (style.faint) cellFg.setAlphaF(cellFg.alphaF() * 0.55);
 
-      // Compute cell rect
-      qreal x = col * m_cellWidth;
-      qreal w = m_cellWidth;
-      qreal h = m_cellHeight;
+      if (hasBg || selected || style.inverse || style.bold) fp.fillRect(cellRect, cellBg);
 
-      // Selection: invert colors
-      if (selected) {
-        qSwap(cellBg, cellFg);
+      QFont font = terminalFont();
+      font.setBold(style.bold);
+      font.setItalic(style.italic);
+      fp.setFont(font);
+
+      if (!style.invisible) {
+        fp.setPen(cellFg);
+        fp.drawText(cellRect, Qt::AlignHCenter | Qt::AlignVCenter, text);
       }
 
-      // Apply bold/faint adjustments
-      if (style.bold) {
-        QFont boldFont = font;
-        boldFont.setBold(true);
-        painter->setFont(boldFont);
-      } else {
-        painter->setFont(font);
+      const QColor underlineColor =
+          ghosttyStyleColorToQColor(style.underline_color, palette, cellFg);
+      drawDecoration(&fp, cellRect, underlineColor, style.underline);
+      if (style.strikethrough) {
+        fp.setPen(cellFg);
+        fp.drawLine(cellRect.left(), cellRect.center().y(),
+                    cellRect.right(), cellRect.center().y());
+      }
+      if (style.overline) {
+        fp.setPen(cellFg);
+        fp.drawLine(cellRect.left(), cellRect.top() + 1,
+                    cellRect.right(), cellRect.top() + 1);
       }
 
-      // Draw cell background
-      painter->fillRect(x, y, w, h, cellBg);
+      // Cells carrying an OSC 8 hyperlink get a thin underline so they are
+      // recognizable as clickable (opened with Ctrl+click).
+      if (hasLink) {
+        fp.setPen(cellFg);
+        fp.drawLine(cellRect.left(), cellRect.bottom() - 1,
+                    cellRect.right(), cellRect.bottom() - 1);
+      }
 
-      // Draw cell text
-      painter->setPen(cellFg);
-      painter->drawText(x, y, w, h,
-        Qt::AlignLeft | Qt::AlignVCenter, text);
-
-      col++;
+      col += span;
     } while (ghostty_render_state_row_cells_next(cells));
   }
+  fp.end();
 
   ghostty_render_state_row_cells_free(cells);
   ghostty_render_state_row_iterator_free(iter);
 
+  painter->drawImage(0, 0, m_frame);
+
+  if (m_bellFlash) {
+    painter->setPen(Qt::NoPen);
+    painter->fillRect(rect, QColor(255, 255, 255, 60));
+  }
+
+  // Cursor -----------------------------------------------------------------
+  bool cursorVisible = false;
+  ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VISIBLE,
+                           &cursorVisible);
+  bool cursorHasPosition = false;
+  ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_HAS_VALUE,
+                           &cursorHasPosition);
+  if (cursorVisible && cursorHasPosition && m_processRunning) {
+    bool blink = false;
+    ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_BLINKING, &blink);
+    if (!(m_cursorBlink && blink && !m_cursorPhase)) {
+      uint16_t cx = 0, cy = 0;
+      ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_X, &cx);
+      ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_Y, &cy);
+      int ghostStyle = 0;
+      ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE,
+                               &ghostStyle);
+
+      const QRectF cell(m_padding + cx * m_cellWidth,
+                        m_padding + m_headerHeight + cy * m_cellHeight,
+                        m_cellWidth, m_cellHeight);
+      bool hasCursorColor = false;
+      GhosttyColorRgb cursorRgb = {0, 0, 0};
+      ghostty_render_state_get(m_renderState,
+                               GHOSTTY_RENDER_STATE_DATA_COLOR_CURSOR_HAS_VALUE,
+                               &hasCursorColor);
+      if (hasCursorColor)
+        ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_COLOR_CURSOR,
+                                 &cursorRgb);
+      QColor cursorColor = hasCursorColor ? ghosttyColorToQColor(cursorRgb) : m_foreground;
+
+      int style = m_cursorStyle >= 0 ? m_cursorStyle : ghostStyle;
+      switch (style) {
+        case 2: // underline
+          cursorColor.setAlphaF(0.9);
+          painter->fillRect(
+              QRectF(cell.left(), cell.bottom() - 3, cell.width(), 3), cursorColor);
+          break;
+        case 0: // bar
+          painter->fillRect(QRectF(cell.left(), cell.top(), qMax(2.0, m_cellWidth / 8.0),
+                                   cell.height()), cursorColor);
+          break;
+        case 3: // hollow block
+          painter->setPen(cursorColor);
+          painter->drawRect(cell.adjusted(1, 1, -1, -1));
+          break;
+        default: { // block
+          QColor fill = cursorColor;
+          fill.setAlphaF(0.65);
+          painter->fillRect(cell, fill);
+          break;
+        }
+      }
+    }
+  }
+
   ghostty_render_state_clean(m_renderState);
 }
-
 void TerminalItem::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) {
   QQuickPaintedItem::geometryChange(newGeometry, oldGeometry);
   updateCellGeometry();
@@ -509,8 +936,33 @@ static QString printableKeyText(int key, const QString &text) {
 }
 
 void TerminalItem::keyPressEvent(QKeyEvent *event) {
-  encodeKey(event->key(), printableKeyText(event->key(), event->text()),
-            qtModsToBits(event->modifiers()), true);
+  const int mods = qtModsToBits(event->modifiers());
+  // Terminal-style clipboard shortcuts, handled before VT encoding.
+  if ((mods & 2) && (mods & 1)) {
+    if (event->key() == Qt::Key_V) {
+      if (QClipboard *clipboard = QGuiApplication::clipboard())
+        pasteText(clipboard->text(QClipboard::Clipboard));
+      return;
+    }
+    if (event->key() == Qt::Key_C) {
+      copySelection();
+      return;
+    }
+  }
+
+  // Scrollback: Shift+PageUp/PageDown move the viewport without touching the PTY.
+  if ((mods & 1) && m_rows > 0) {
+    if (event->key() == Qt::Key_PageUp) {
+      scrollViewport(-m_rows);
+      return;
+    }
+    if (event->key() == Qt::Key_PageDown) {
+      scrollViewport(m_rows);
+      return;
+    }
+  }
+
+  encodeKey(event->key(), printableKeyText(event->key(), event->text()), mods, true);
 }
 
 void TerminalItem::keyReleaseEvent(QKeyEvent *event) {
@@ -530,6 +982,18 @@ void TerminalItem::keyRelease(int key, int mods, bool pressed) {
 
 void TerminalItem::encodeKey(int key, const QString &text, int mods, bool pressed) {
   if (!m_terminal || !m_keyEncoder || !m_running) return;
+
+  // Any keypress returns the viewport to the bottom (leaves scrollback) and
+  // clears any active text selection.
+  if (pressed) {
+    if (m_scrollOffset > 0) scrollToBottom();
+    if (m_selecting) {
+      m_selecting = false;
+      ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_SELECTION, nullptr);
+      selectionChanged();
+      update();
+    }
+  }
 
   {
     std::lock_guard<std::mutex> lock(m_terminalMutex);
@@ -608,97 +1072,269 @@ void TerminalItem::encodeKey(int key, const QString &text, int mods, bool presse
   ghostty_key_event_free(event);
 }
 
-void TerminalItem::mousePress(qreal x, qreal y, int button, int mods) {
-  Q_UNUSED(mods);
+bool TerminalItem::cellAt(qreal x, qreal y, uint16_t *col, uint32_t *row) const {
+  const qreal cx = x - m_padding;
+  const qreal cy = y - m_padding - m_headerHeight;
+  if (cx < 0 || cy < 0 || m_cellWidth <= 0 || m_cellHeight <= 0) return false;
+  const int c = (int)(cx / m_cellWidth);
+  const int r = (int)(cy / m_cellHeight);
+  if (c < 0 || c >= m_cols || r < 0 || r >= m_rows) return false;
+  *col = (uint16_t)c;
+  *row = (uint32_t)r;
+  return true;
+}
+
+static GhosttyPoint viewportPoint(uint16_t col, uint32_t row) {
+  GhosttyPoint point = {};
+  point.tag = GHOSTTY_POINT_TAG_VIEWPORT;
+  point.value.coordinate.x = col;
+  point.value.coordinate.y = row;
+  return point;
+}
+
+bool TerminalItem::linkUriAt(qreal x, qreal y, QString *uri) const {
+  if (!m_terminal || !uri) return false;
+  uint16_t col = 0;
+  uint32_t row = 0;
+  if (!cellAt(x, y, &col, &row)) return false;
+
+  std::lock_guard<std::mutex> lock(m_terminalMutex);
+  const GhosttyPoint point = viewportPoint(col, row);
+  GhosttyGridRef ref = {};
+  if (ghostty_terminal_grid_ref(m_terminal, point, &ref) != GHOSTTY_SUCCESS)
+    return false;
+
+  uint8_t buf[512];
+  size_t len = sizeof(buf);
+  GhosttyResult r = ghostty_grid_ref_hyperlink_uri(&ref, buf, sizeof(buf), &len);
+  if (r == GHOSTTY_OUT_OF_SPACE && len > 0 && len <= sizeof(buf)) {
+    r = ghostty_grid_ref_hyperlink_uri(&ref, buf, sizeof(buf), &len);
+  }
+  if (r != GHOSTTY_SUCCESS || len == 0) return false;
+  *uri = QString::fromUtf8((const char *)buf, (int)len);
+  return !uri->isEmpty();
+}
+
+static bool terminalHasMouseTracking(GhosttyTerminal terminal) {
+  if (!terminal) return false;
+  GhosttyMouseTrackingMode tracking = GHOSTTY_MOUSE_TRACKING_NONE;
+  ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &tracking);
+  return tracking != GHOSTTY_MOUSE_TRACKING_NONE;
+}
+
+void TerminalItem::beginSelection(qreal x, qreal y, int clickCount) {
+  if (!m_terminal || terminalHasMouseTracking(m_terminal)) return;
+  uint16_t col = 0;
+  uint32_t row = 0;
+  if (!cellAt(x, y, &col, &row)) return;
+
+  m_anchorCol = col;
+  m_anchorRow = row;
+  m_clickCount = clickCount;
+  m_selecting = true;
+
+  const GhosttyPoint point = viewportPoint(col, row);
+  GhosttyGridRef ref = {};
+  if (ghostty_terminal_grid_ref(m_terminal, point, &ref) != GHOSTTY_SUCCESS) return;
+  m_anchorRef = ref;
+
+  GhosttySelection selection = {};
+  if (clickCount >= 3) {
+    GhosttyTerminalSelectLineOptions options = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectLineOptions);
+    options.ref = ref;
+    if (ghostty_terminal_select_line(m_terminal, &options, &selection) != GHOSTTY_SUCCESS) return;
+  } else if (clickCount == 2) {
+    GhosttyTerminalSelectWordOptions options = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectWordOptions);
+    options.ref = ref;
+    if (ghostty_terminal_select_word(m_terminal, &options, &selection) != GHOSTTY_SUCCESS) return;
+  } else {
+    selection.start = ref;
+    selection.end = ref;
+  }
+  ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_SELECTION, &selection);
+  update();
+}
+
+void TerminalItem::dragSelection(qreal x, qreal y) {
+  if (!m_terminal || !m_selecting) return;
+  uint16_t col = 0;
+  uint32_t row = 0;
+  if (!cellAt(x, y, &col, &row)) return;
+
+  const GhosttyPoint point = viewportPoint(col, row);
+  GhosttyGridRef ref = {};
+  if (ghostty_terminal_grid_ref(m_terminal, point, &ref) != GHOSTTY_SUCCESS) return;
+
+  GhosttySelection selection = {};
+  if (m_clickCount >= 3) {
+    GhosttyTerminalSelectLineOptions options = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectLineOptions);
+    options.ref = ref;
+    if (ghostty_terminal_select_line(m_terminal, &options, &selection) != GHOSTTY_SUCCESS) return;
+  } else if (m_clickCount == 2) {
+    GhosttyTerminalSelectWordBetweenOptions options =
+        GHOSTTY_INIT_SIZED(GhosttyTerminalSelectWordBetweenOptions);
+    options.start = m_anchorRef;
+    options.end = ref;
+    if (ghostty_terminal_select_word_between(m_terminal, &options, &selection) != GHOSTTY_SUCCESS)
+      return;
+  } else {
+    selection.start = m_anchorRef;
+    selection.end = ref;
+  }
+  ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_SELECTION, &selection);
+  update();
+}
+
+void TerminalItem::endSelection() {
+  if (!m_selecting) return;
+  m_selecting = false;
+  copySelection();
+}
+
+void TerminalItem::copySelection() {
+  if (!m_terminal) return;
+  GhosttyTerminalSelectionFormatOptions options =
+      GHOSTTY_INIT_SIZED(GhosttyTerminalSelectionFormatOptions);
+  options.emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+  options.unwrap = true;
+  options.trim = true;
+
+  uint8_t *data = nullptr;
+  size_t len = 0;
+  GhosttyResult r = ghostty_terminal_selection_format_alloc(
+      m_terminal, nullptr, options, &data, &len);
+  if (r != GHOSTTY_SUCCESS || !data || len == 0) {
+    if (data) ghostty_free(nullptr, data, len);
+    return;
+  }
+  const QString text = QString::fromUtf8((const char *)data, (int)len);
+  ghostty_free(nullptr, data, len);
+  if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+    clipboard->setText(text, QClipboard::Clipboard);
+    clipboard->setText(text, QClipboard::Selection);
+    copied(text);
+  }
+}
+
+void TerminalItem::encodeMouse(int action, int button, qreal x, qreal y, int mods) {
   if (!m_terminal || !m_mouseEncoder || !m_running) return;
   {
     std::lock_guard<std::mutex> lock(m_terminalMutex);
     ghostty_mouse_encoder_setopt_from_terminal(m_mouseEncoder, m_terminal);
+    GhosttyMouseTrackingMode tracking = GHOSTTY_MOUSE_TRACKING_NONE;
+    ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &tracking);
+    // With tracking off, the left button is handled locally as text selection.
+    if (tracking == GHOSTTY_MOUSE_TRACKING_NONE && button == GHOSTTY_MOUSE_BUTTON_LEFT)
+      return;
+    bool anyPressed = m_selecting;
+    ghostty_mouse_encoder_setopt(m_mouseEncoder,
+                                 GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &anyPressed);
   }
+  updateMouseEncoderSize();
 
   GhosttyMouseEvent event = nullptr;
   ghostty_mouse_event_new(nullptr, &event);
-  ghostty_mouse_event_set_action(event, GHOSTTY_MOUSE_ACTION_PRESS);
-
-  GhosttyMouseButton gbutton = GHOSTTY_MOUSE_BUTTON_LEFT;
-  switch (button) {
-    case Qt::RightButton: gbutton = GHOSTTY_MOUSE_BUTTON_RIGHT; break;
-    case Qt::MiddleButton: gbutton = GHOSTTY_MOUSE_BUTTON_MIDDLE; break;
-    default: gbutton = GHOSTTY_MOUSE_BUTTON_LEFT; break;
-  }
-  ghostty_mouse_event_set_button(event, gbutton);
+  ghostty_mouse_event_set_action(event, (GhosttyMouseAction)action);
+  ghostty_mouse_event_set_button(event, (GhosttyMouseButton)button);
+  GhosttyMousePosition position = {(float)(x - m_padding), (float)(y - m_padding)};
+  ghostty_mouse_event_set_position(event, position);
+  GhosttyMods gmods = 0;
+  if (mods & 1) gmods = (GhosttyMods)(gmods | GHOSTTY_MODS_SHIFT);
+  if (mods & 2) gmods = (GhosttyMods)(gmods | GHOSTTY_MODS_CTRL);
+  if (mods & 4) gmods = (GhosttyMods)(gmods | GHOSTTY_MODS_ALT);
+  if (mods & 8) gmods = (GhosttyMods)(gmods | GHOSTTY_MODS_SUPER);
+  ghostty_mouse_event_set_mods(event, gmods);
 
   char buf[64];
   size_t written = 0;
   ghostty_mouse_encoder_encode(m_mouseEncoder, event, buf, sizeof(buf), &written);
   if (written > 0) ptyWrite(buf, written);
-
   ghostty_mouse_event_free(event);
+}
+
+void TerminalItem::mousePress(qreal x, qreal y, int button, int mods) {
   setFocus(true);
+  if (!m_running) return;
+
+  const qint64 now = QDateTime::currentMSecsSinceEpoch();
+  m_clickCount = (now - m_lastPressMs < 450) ? qMin(3, m_clickCount + 1) : 1;
+  m_lastPressMs = now;
+
+  if (button == Qt::MiddleButton) {
+    if (QClipboard *clipboard = QGuiApplication::clipboard())
+      pasteText(clipboard->text(QClipboard::Selection));
+    return;
+  }
+  if (button == Qt::RightButton) {
+    // With mouse tracking the program owns right-click; otherwise copy the
+    // selection to the clipboard (and primary selection).
+    if (terminalHasMouseTracking(m_terminal)) {
+      encodeMouse(GHOSTTY_MOUSE_ACTION_PRESS, GHOSTTY_MOUSE_BUTTON_RIGHT, x, y, mods);
+      return;
+    }
+    copySelection();
+    return;
+  }
+  if (button == Qt::LeftButton && !terminalHasMouseTracking(m_terminal))
+    beginSelection(x, y, m_clickCount);
+  encodeMouse(GHOSTTY_MOUSE_ACTION_PRESS, GHOSTTY_MOUSE_BUTTON_LEFT, x, y, mods);
 }
 
 void TerminalItem::mouseRelease(qreal x, qreal y, int button, int mods) {
-  Q_UNUSED(mods);
-  if (!m_terminal || !m_mouseEncoder || !m_running) return;
-  {
-    std::lock_guard<std::mutex> lock(m_terminalMutex);
-    ghostty_mouse_encoder_setopt_from_terminal(m_mouseEncoder, m_terminal);
+  if (!m_running) return;
+  if (button == Qt::LeftButton) {
+    // Ctrl+click opens a hyperlink under the cursor instead of copying.
+    if (mods & 2) {
+      QString uri;
+      if (linkUriAt(x, y, &uri) && !uri.isEmpty())
+        QDesktopServices::openUrl(QUrl(uri));
+      return;
+    }
+    endSelection();
+  } else if (button == Qt::RightButton && terminalHasMouseTracking(m_terminal)) {
+    encodeMouse(GHOSTTY_MOUSE_ACTION_RELEASE, GHOSTTY_MOUSE_BUTTON_RIGHT, x, y, mods);
+    return;
   }
+  encodeMouse(GHOSTTY_MOUSE_ACTION_RELEASE, GHOSTTY_MOUSE_BUTTON_LEFT, x, y, mods);
+}
 
-  GhosttyMouseEvent event = nullptr;
-  ghostty_mouse_event_new(nullptr, &event);
-  ghostty_mouse_event_set_action(event, GHOSTTY_MOUSE_ACTION_RELEASE);
-
-  GhosttyMouseButton gbutton = GHOSTTY_MOUSE_BUTTON_LEFT;
-  switch (button) {
-    case Qt::RightButton: gbutton = GHOSTTY_MOUSE_BUTTON_RIGHT; break;
-    case Qt::MiddleButton: gbutton = GHOSTTY_MOUSE_BUTTON_MIDDLE; break;
-    default: gbutton = GHOSTTY_MOUSE_BUTTON_LEFT; break;
-  }
-  ghostty_mouse_event_set_button(event, gbutton);
-
-  char buf[64];
-  size_t written = 0;
-  ghostty_mouse_encoder_encode(m_mouseEncoder, event, buf, sizeof(buf), &written);
-  if (written > 0) ptyWrite(buf, written);
-
-  ghostty_mouse_event_free(event);
+void TerminalItem::mouseMove(qreal x, qreal y, int buttons, int mods) {
+  if (!m_running) return;
+  if (m_selecting) dragSelection(x, y);
+  int button = GHOSTTY_MOUSE_BUTTON_LEFT;
+  if (buttons & Qt::RightButton) button = GHOSTTY_MOUSE_BUTTON_RIGHT;
+  else if (buttons & Qt::MiddleButton) button = GHOSTTY_MOUSE_BUTTON_MIDDLE;
+  encodeMouse(GHOSTTY_MOUSE_ACTION_MOTION, button, x, y, mods);
 }
 
 void TerminalItem::mouseWheel(qreal x, qreal y, qreal deltaX, qreal deltaY) {
-  Q_UNUSED(x); Q_UNUSED(y); Q_UNUSED(deltaX);
-  if (!m_terminal || !m_mouseEncoder || !m_running) return;
-  {
-    std::lock_guard<std::mutex> lock(m_terminalMutex);
-    ghostty_mouse_encoder_setopt_from_terminal(m_mouseEncoder, m_terminal);
-  }
-
-  GhosttyMouseEvent event = nullptr;
-  ghostty_mouse_event_new(nullptr, &event);
-
-  if (deltaY < 0) {
-    ghostty_mouse_event_set_action(event, GHOSTTY_MOUSE_ACTION_PRESS);
-    ghostty_mouse_event_set_button(event, GHOSTTY_MOUSE_BUTTON_FOUR);
-  } else if (deltaY > 0) {
-    ghostty_mouse_event_set_action(event, GHOSTTY_MOUSE_ACTION_PRESS);
-    ghostty_mouse_event_set_button(event, GHOSTTY_MOUSE_BUTTON_FIVE);
-  } else {
-    ghostty_mouse_event_free(event);
+  Q_UNUSED(deltaX);
+  if (!m_running) return;
+  if (deltaY == 0) return;
+  int mods = qtModsToBits(QGuiApplication::keyboardModifiers());
+  if (mods & 1) { // Shift + wheel: scroll the scrollback viewport.
+    const int lines = qMin(5, qMax(1, qAbs((int)deltaY / 120))) * 3;
+    scrollViewport(deltaY < 0 ? -lines : lines);
     return;
   }
-
-  char buf[64];
-  size_t written = 0;
-  ghostty_mouse_encoder_encode(m_mouseEncoder, event, buf, sizeof(buf), &written);
-  if (written > 0) ptyWrite(buf, written);
-
-  ghostty_mouse_event_free(event);
+  const int button = deltaY < 0 ? GHOSTTY_MOUSE_BUTTON_FOUR : GHOSTTY_MOUSE_BUTTON_FIVE;
+  const int reps = qMin(5, qMax(1, qAbs((int)deltaY / 120)));
+  for (int i = 0; i < reps; ++i) {
+    encodeMouse(GHOSTTY_MOUSE_ACTION_PRESS, button, x, y, 0);
+    encodeMouse(GHOSTTY_MOUSE_ACTION_RELEASE, button, x, y, 0);
+  }
 }
 
 void TerminalItem::pasteText(const QString &text) {
-  if (!m_terminal || !m_running) return;
+  if (!m_running) return;
   QByteArray bracketed = "\x1b[200~" + text.toUtf8() + "\x1b[201~";
   ptyWrite(bracketed.constData(), bracketed.size());
+}
+
+void TerminalItem::restart() {
+  if (!m_enabled) return;
+  stop();
+  start();
 }
 
 void TerminalItem::focusIn() {

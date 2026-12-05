@@ -171,6 +171,28 @@ focus, and keystrokes are only delivered while focused. When unfocused or
 hidden by a workspace rule, the PTY stops producing output but the shell
 session remains alive.
 
+It renders the terminal cursor (bar/block/underline/hollow block), wide
+characters and grapheme clusters, and SGR styling (bold, italic, faint,
+inverse, underline, strikethrough, overline, 256-color). Text selection works
+by dragging (double-click for word, triple-click for line); `Ctrl+Shift+C`
+copies to both the clipboard and the primary selection, `Ctrl+Shift+V`
+pastes, and middle-click pastes the primary selection. When the shell exits,
+a one-click restart appears showing the exit code or signal.
+
+Scrollback: `Shift+PageUp`/`Shift+PageDown` and `Shift+wheel` scroll the
+viewport back into history; any keypress returns to the bottom. A scrollbar on
+the right edge shows the scrollback position (drag the thumb or click the
+track to jump); when scrolled up and new output arrives, a "New output"
+indicator appears in the bottom-right — click it to jump back to the bottom.
+The cursor blinks only while the pane is focused. Received `BEL` characters
+flash the pane briefly. Cells carrying an OSC 8 hyperlink are underlined and
+can be opened with `Ctrl+click` (`xdg-open`). With mouse tracking enabled by a
+running program (e.g. `less --mouse`, vim), right-click is passed through to
+the program instead of copying. `Ctrl+Shift+C` copies to both the clipboard
+and the primary selection, `Ctrl+Shift+V` pastes, and middle-click pastes the
+primary selection; a brief "Copied" toast confirms each copy. When the shell
+exits, a one-click restart appears showing the exit code or signal.
+
 | Key | Default | Description |
 |-----|---------|-------------|
 | `enabled` | `true` | Show/hide the terminal |
@@ -183,6 +205,11 @@ session remains alive.
 | `shell` | `""` | `""`=`$SHELL`, or a custom shell command |
 | `fontFamily` | `"monospace"` | Font family for terminal text |
 | `fontSize` | `14` | Font size in pixels |
+| `lineHeight` | `1.0` | Line-height multiplier (0.8–3) |
+| `padding` | `8` | Inner padding in px (0–64) |
+| `cursorStyle` | `""` | `""`=follow app, `bar`, `block`, `underline`, `hollow` |
+| `cursorBlink` | `true` | Blink the cursor when the app requests it |
+| `showTitle` | `false` | Show the shell's OSC title in a small header |
 
 Centered on the desktop:
 

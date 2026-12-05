@@ -3,6 +3,8 @@
 #include <QQuickPaintedItem>
 #include <QColor>
 #include <QFont>
+#include <QTimer>
+#include <QImage>
 
 #include <atomic>
 #include <thread>
@@ -44,6 +46,22 @@ class TerminalItem : public QQuickPaintedItem {
   Q_PROPERTY(int cols READ cols NOTIFY geometryChangedSignal)
   Q_PROPERTY(int rows READ rows NOTIFY geometryChangedSignal)
   Q_PROPERTY(QString lastError READ lastError NOTIFY errorChanged)
+  Q_PROPERTY(QString title READ title NOTIFY titleChanged)
+  Q_PROPERTY(bool processRunning READ isProcessRunning NOTIFY processRunningChanged)
+  Q_PROPERTY(int cursorStyle READ cursorStyle WRITE setCursorStyle NOTIFY themeChanged)
+  Q_PROPERTY(bool cursorBlink READ cursorBlink WRITE setCursorBlink NOTIFY themeChanged)
+  Q_PROPERTY(qreal lineHeight READ lineHeight WRITE setLineHeight NOTIFY themeChanged)
+  Q_PROPERTY(int padding READ padding WRITE setPadding NOTIFY themeChanged)
+  Q_PROPERTY(qreal titleHeight READ titleHeight WRITE setTitleHeight NOTIFY themeChanged)
+  Q_PROPERTY(int exitCode READ exitCode NOTIFY exitCodeChanged)
+  // Scrollback viewport position (rows scrolled up from the bottom, 0 = at bottom).
+  Q_PROPERTY(int scrollOffset READ scrollOffset NOTIFY scrollOffsetChanged)
+  // Maximum scrollback rows available (total - viewport height).
+  Q_PROPERTY(int scrollMax READ scrollMax NOTIFY scrollMaxChanged)
+  // True when new PTY output arrived while the viewport is scrolled up.
+  Q_PROPERTY(bool newOutputPending READ newOutputPending NOTIFY newOutputPendingChanged)
+  // True when a non-empty text selection is active.
+  Q_PROPERTY(bool hasSelection READ hasSelection NOTIFY selectionChanged)
 
 public:
   explicit TerminalItem(QQuickItem *parent = nullptr);
@@ -77,6 +95,17 @@ public:
   int rows() const { return m_rows; }
 
   QString lastError() const { return m_lastError; }
+  QString title() const { return m_title; }
+  bool isProcessRunning() const { return m_processRunning; }
+
+  int cursorStyle() const { return m_cursorStyle; }
+  void setCursorStyle(int style);
+  bool cursorBlink() const { return m_cursorBlink; }
+  void setCursorBlink(bool blink);
+  qreal lineHeight() const { return m_lineHeight; }
+  void setLineHeight(qreal height);
+  int padding() const { return m_padding; }
+  void setPadding(int padding);
 
 signals:
   void shellChanged();
@@ -87,6 +116,13 @@ signals:
   void geometryChangedSignal();
   void errorChanged();
   void titleChanged(const QString &title);
+  void processRunningChanged();
+  void copied(const QString &text);
+  void exitCodeChanged();
+  void scrollOffsetChanged();
+  void scrollMaxChanged();
+  void newOutputPendingChanged();
+  void selectionChanged();
 
 public slots:
   // Input - called from QML
@@ -94,14 +130,37 @@ public slots:
   void keyRelease(int key, int mods, bool pressed);
   void mousePress(qreal x, qreal y, int button, int mods);
   void mouseRelease(qreal x, qreal y, int button, int mods);
+  void mouseMove(qreal x, qreal y, int buttons, int mods);
   void mouseWheel(qreal x, qreal y, qreal deltaX, qreal deltaY);
   void pasteText(const QString &text);
+  void copySelection();
   void focusIn();
   void focusOut();
 
   // Lifecycle
   void start();
   void stop();
+  void restart();
+  void onCursorBlink();
+
+  // Scrollback
+  void scrollViewport(int deltaRows); // positive = down, negative = up
+  void scrollToBottom();
+  int scrollOffset() const { return m_scrollOffset; }
+  int scrollMax() const;
+  bool newOutputPending() const { return m_newOutputPending; }
+  bool hasSelection() const { return m_selecting; }
+  void setTitleHeight(qreal height);
+  qreal titleHeight() const { return m_headerHeight; }
+
+  // Reset the terminal to its initial state (RIS / ESC c).
+  void reset();
+
+  // Exit status of the last shell process (-1 = still running / unknown).
+  int exitCode() const { return m_exitCode; }
+
+  // Bell (BEL) visual feedback.
+  void bellFlash();
 
 protected:
   void paint(QPainter *painter) override;
@@ -111,18 +170,6 @@ protected:
   void keyReleaseEvent(QKeyEvent *event) override;
 
 private:
-  // PTY + terminal state
-  void ptyReaderLoop();
-  void ptyWrite(const char *data, size_t len);
-  void resizeTerminal(int cols, int rows);
-  void updateCellGeometry();
-  void clearError();
-  void setError(const QString &err);
-
-  // Input encoding
-  void encodeKey(int key, const QString &text, int mods, bool pressed);
-  void encodeFocus(bool gained);
-
   // Members
   QString m_shell;
   QString m_fontFamily;
@@ -134,11 +181,49 @@ private:
   bool m_enabled;
   bool m_focused;
   QString m_lastError;
+  QString m_title;
+  bool m_processRunning;
+
+  int m_cursorStyle = -1; // -1 = follow terminal DECSCUSR
+  bool m_cursorBlink = true;
+  qreal m_lineHeight = 1.0;
+  int m_padding = 8;
 
   int m_cols;
   int m_rows;
   qreal m_cellWidth;
   qreal m_cellHeight;
+
+  // Local selection state
+  bool m_selecting = false;
+  uint16_t m_anchorCol = 0;
+  uint32_t m_anchorRow = 0;
+  GhosttyGridRef m_anchorRef = {};
+  int m_clickCount = 1;
+  qint64 m_lastPressMs = 0;
+
+  // Cursor blink phase (toggled by m_cursorTimer)
+  bool m_cursorPhase = true;
+  QTimer m_cursorTimer;
+
+  // Bell visual flash (BEL character received).
+  QTimer m_bellTimer;
+  bool m_bellFlash = false;
+
+  // Cached framebuffer: only dirty rows are redrawn into it each frame, then
+  // it is blitted to the item. Keeps text from being erased between frames.
+  QImage m_frame;
+
+  // Scrollback: number of rows the viewport has been scrolled up from the
+  // bottom (0 = at the bottom). Maintained via ghostty_terminal_scroll_viewport.
+  int m_scrollOffset = 0;
+  // True when new PTY output arrived while the viewport is scrolled up.
+  bool m_newOutputPending = false;
+  // Height reserved at the top of the pane for an optional title header, so
+  // terminal rendering starts below it and never overlaps it.
+  qreal m_headerHeight = 0;
+  // Exit status of the last shell process: >=0 exit code, <0 = -signal, -1 = unknown/still running.
+  int m_exitCode = -1;
 
   int m_ptyMasterFd;
   pid_t m_ptyPid;
@@ -146,12 +231,49 @@ private:
   std::thread m_readerThread;
   std::mutex m_ptyMutex;
   // Serializes access to m_terminal between the PTY reader thread and the
-  // GUI thread (paint, resize, input encoders).
-  std::mutex m_terminalMutex;
+  // GUI thread (paint, resize, input encoders). Mutable so const observers
+  // (e.g. linkUriAt) can take it briefly for a consistent read.
+  mutable std::mutex m_terminalMutex;
 
   // libghostty-vt handles
   GhosttyTerminal m_terminal;
   GhosttyRenderState m_renderState;
   GhosttyKeyEncoder m_keyEncoder;
   GhosttyMouseEncoder m_mouseEncoder;
+  GhosttySelectionGesture m_selectionGesture = nullptr;
+
+private:
+  // PTY + terminal state
+  void ptyReaderLoop();
+  void ptyWrite(const char *data, size_t len);
+  void resizeTerminal(int cols, int rows);
+  void updateCellGeometry();
+  void updateMouseEncoderSize();
+  void clearError();
+  void setError(const QString &err);
+  QFont terminalFont() const;
+
+  // Input encoding
+  void encodeKey(int key, const QString &text, int mods, bool pressed);
+  void encodeFocus(bool gained);
+  void encodeMouse(int action, int button, qreal x, qreal y, int mods);
+
+  // Local text selection
+  void beginSelection(qreal x, qreal y, int clickCount);
+  void dragSelection(qreal x, qreal y);
+  void endSelection();
+  bool cellAt(qreal x, qreal y, uint16_t *col, uint32_t *row) const;
+  void readTitle();
+  void setProcessRunning(bool running);
+
+  // New-output tracking: mark pending output when scrolled up, clear on scroll
+  // to bottom or keypress.
+  void markNewOutput();
+  void clearNewOutput();
+
+  // Scrollback / rendering helpers
+  void installTerminalCallbacks();
+  static void bellCallback(GhosttyTerminal terminal, void *userdata);
+  qreal scrollOffsetMax() const;
+  bool linkUriAt(qreal x, qreal y, QString *uri) const;
 };
