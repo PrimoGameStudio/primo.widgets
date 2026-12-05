@@ -51,6 +51,7 @@ Item {
   // Copy toast: shown briefly when text is copied to the clipboard.
   property bool copyToastVisible: false
   property string copyToastText: "Copied"
+  property int copyToastTimeoutId: 0
 
   // Find-in-terminal overlay.
   property bool findVisible: false
@@ -351,8 +352,12 @@ Item {
     }
 
     onCopied: {
+      if (root.copyToastTimeoutId !== 0) clearTimeout(root.copyToastTimeoutId)
       root.copyToastVisible = true
-      root.copyToastTimer.restart()
+      root.copyToastTimeoutId = setTimeout(() => {
+        root.copyToastVisible = false
+        root.copyToastTimeoutId = 0
+      }, 2000)
     }
 
     onSearchChanged: {
@@ -457,13 +462,5 @@ Rectangle {
       opacity: 0.8
     }
   }
-}
-
-// Hide the copy toast after a short delay.
-Timer {
-  id: copyToastTimer
-  interval: 2000
-  repeat: false
-  onTriggered: root.copyToastVisible = false
 }
 }
