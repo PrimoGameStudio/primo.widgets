@@ -462,7 +462,7 @@ Rectangle {
 // Hide the copy toast after a short delay.
 Timer {
   id: copyToastTimer
-  interval: 1500
+  interval: 2000
   repeat: false
   onTriggered: root.copyToastVisible = false
 }
