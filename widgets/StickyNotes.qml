@@ -389,12 +389,15 @@ Item {
       }
 
       readonly property bool workspaceMatch: root.matchesWorkspace(root.noteSettings, surface.activeWorkspace)
-      visible: root.notesEnabled && !root.boardHidden && surface.workspaceMatch && !remapGuard.remapping
+      visible: root.notesEnabled && !root.boardHidden && surface.workspaceMatch
       color: "transparent"
       anchors { top: true; bottom: true; left: true; right: true }
       updatesEnabled: true
 
-      ScreenMoveRemap { id: remapGuard; window: surface }
+      // ScreenMoveRemap was removed in Quickshell 0.3.2 / Omarchy 4.6.
+      // Without it, notes won't auto-reposition when a monitor is rearranged
+      // until the shell restarts — acceptable degradation, and it keeps the
+      // whole widget plugin (and every other widget) from failing to load.
 
       // exclusiveZone 0 reserves nothing, but still respects the bar's own
       // zone, so the surface starts below the bar instead of behind it.
