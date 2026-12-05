@@ -49,6 +49,8 @@ Item {
 
     focus: root.enabled && root.workspaceVisible
 
+    Component.onCompleted: terminal.forceActiveFocus()
+
     onFindRequested: root.findRequested()
     onNewTabRequested: root.newTabRequested()
 

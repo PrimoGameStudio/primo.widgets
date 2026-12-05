@@ -67,7 +67,7 @@ Item {
   // Split direction for the active tab's pane layout: "none", "horizontal", "vertical".
   property string splitDirection: "none"
 
-  // The currently focused TerminalPane (set by each pane's focusRequested signal).
+  // The currently focused TerminalPane.
   property var focusedPane: null
 
   // Whether the widget is visible on the current workspace (set by Service.qml).
@@ -106,9 +106,6 @@ Item {
       themeColor: root.themeColor
       themePalette: root.themePalette
       workspaceVisible: root.workspaceVisible
-      onFocusRequested: {
-        root.focusedPane = terminal
-      }
       onFindRequested: root.showFindBar()
     }
   }
@@ -127,9 +124,6 @@ Item {
           themeColor: root.themeColor
           themePalette: root.themePalette
           workspaceVisible: root.enabled
-          onFocusRequested: {
-            root.focusedPane = terminal
-          }
           onFindRequested: root.showFindBar()
         }
       }
@@ -150,9 +144,6 @@ Item {
           themeColor: root.themeColor
           themePalette: root.themePalette
           workspaceVisible: root.enabled
-          onFocusRequested: {
-            root.focusedPane = terminal
-          }
           onFindRequested: root.showFindBar()
         }
       }
