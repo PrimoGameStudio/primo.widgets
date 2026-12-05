@@ -198,7 +198,7 @@ Item {
 
     onCopied: {
       root.copyToastVisible = true
-      root.copyToastTimer.restart()
+      copyToastTimer.restart()
     }
   }
 
