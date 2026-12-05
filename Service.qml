@@ -341,10 +341,22 @@ Item {
       Component.onCompleted: {
         Hyprland.refreshWorkspaces()
         wsTimer.restart()
+        Qt.callLater(panel.rebuildMask)
       }
       WlrLayershell.namespace: root.settings.namespace || "primo.widgets"
       WlrLayershell.layer: WlrLayer.Bottom
-      WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+      // Hyprland doesn't reliably focus an already-mapped OnDemand layer
+      // surface. Prime Exclusive briefly on terminal click to acquire focus,
+      // then settle back to OnDemand so other windows keep normal focus.
+      property bool terminalFocusPrimed: false
+      Timer {
+        id: terminalFocusTimer
+        interval: 200
+        onTriggered: panel.terminalFocusPrimed = false
+      }
+      WlrLayershell.keyboardFocus: panel.terminalFocusPrimed
+        ? WlrKeyboardFocus.Exclusive
+        : WlrKeyboardFocus.OnDemand
       exclusionMode: ExclusionMode.Ignore
 
       // Steam tile items (click-to-launch).
@@ -360,6 +372,11 @@ Item {
         onObjectAdded: panel.rebuildMask()
         onObjectRemoved: panel.rebuildMask()
       }
+      // The terminal is interactive too, so let clicks through to its pane.
+      Region {
+        id: terminalMaskRegion
+        item: terminalWidget
+      }
       property var maskRegions: []
       function rebuildMask() {
         var parts = []
@@ -367,6 +384,7 @@ Item {
           var obj = steamMaskParts.objectAt(i)
           if (obj) parts.push(obj)
         }
+        if (terminalWidget && terminalWidget.visible) parts.push(terminalMaskRegion)
         panel.maskRegions = parts
       }
       mask: Region { regions: panel.maskRegions }
@@ -431,12 +449,18 @@ Item {
         // Terminal widget - shares the surface but renders its own rect.
         // Visibility and PTY lifecycle are gated by workspaceVisible.
         Widgets.Terminal {
+          id: terminalWidget
           widgetSettings: (root.settings.widgets && root.settings.widgets.terminal) ? root.settings.widgets.terminal : root.defaults.widgets.terminal
           themeColor: root.themeColor
           themePalette: root.themePalette
           visible: widgetSettings.enabled === true
             && root.visibleOnWorkspace(widgetSettings, panel.activeWorkspace)
           workspaceVisible: root.visibleOnWorkspace(widgetSettings, panel.activeWorkspace)
+          onVisibleChanged: panel.rebuildMask()
+          onFocusRequested: {
+            panel.terminalFocusPrimed = true
+            terminalFocusTimer.restart()
+          }
         }
 
       }

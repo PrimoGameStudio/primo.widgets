@@ -105,8 +105,10 @@ public slots:
 
 protected:
   void paint(QPainter *painter) override;
-  void geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry);
+  void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
   bool event(QEvent *event) override;
+  void keyPressEvent(QKeyEvent *event) override;
+  void keyReleaseEvent(QKeyEvent *event) override;
 
 private:
   // PTY + terminal state
@@ -118,7 +120,7 @@ private:
   void setError(const QString &err);
 
   // Input encoding
-  void encodeKey(int key, int mods, bool pressed);
+  void encodeKey(int key, const QString &text, int mods, bool pressed);
   void encodeFocus(bool gained);
 
   // Members
@@ -143,6 +145,9 @@ private:
   std::atomic<bool> m_running;
   std::thread m_readerThread;
   std::mutex m_ptyMutex;
+  // Serializes access to m_terminal between the PTY reader thread and the
+  // GUI thread (paint, resize, input encoders).
+  std::mutex m_terminalMutex;
 
   // libghostty-vt handles
   GhosttyTerminal m_terminal;

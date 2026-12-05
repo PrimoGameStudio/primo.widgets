@@ -5,6 +5,7 @@
 #include <QGuiApplication>
 #include <QDebug>
 #include <QWindow>
+#include <QKeyEvent>
 
 #include <unistd.h>
 #include <stdlib.h>
@@ -154,6 +155,13 @@ void TerminalItem::setEnabled(bool enabled) {
 
 void TerminalItem::start() {
   if (m_running) return;
+  // An empty `shell` property means "use $SHELL" (the documented default).
+  // QML binds shell: "" because config.json uses "" for the default, which
+  // clobbers the value read from $SHELL in the constructor — so resolve it
+  // here at start time before deciding there is no shell.
+  if (m_shell.isEmpty()) {
+    m_shell = QString::fromLocal8Bit(getenv("SHELL") ? getenv("SHELL") : "/bin/bash");
+  }
   if (m_shell.isEmpty()) { setError("no shell configured"); return; }
 
   clearError();
@@ -247,8 +255,13 @@ void TerminalItem::ptyReaderLoop() {
 
     ssize_t n = read(fd, buf, sizeof(buf));
     if (n > 0) {
-      ghostty_terminal_vt_write(m_terminal, (const uint8_t *)buf, (size_t)n);
-      ghostty_render_state_update(m_renderState, m_terminal);
+      {
+        std::lock_guard<std::mutex> lock(m_terminalMutex);
+        ghostty_terminal_vt_write(m_terminal, (const uint8_t *)buf, (size_t)n);
+      }
+      // The GUI paint thread owns render-state updates and row iteration;
+      // asking it to repaint here is enough (no cross-thread render-state
+      // access, which would race with paint).
       QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
     } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
       break;
@@ -275,6 +288,7 @@ void TerminalItem::resizeTerminal(int cols, int rows) {
   m_rows = rows;
 
   if (m_terminal) {
+    std::lock_guard<std::mutex> lock(m_terminalMutex);
     ghostty_terminal_resize(m_terminal, m_cols, m_rows, 0, 0);
     ghostty_render_state_update(m_renderState, m_terminal);
   }
@@ -330,22 +344,36 @@ void TerminalItem::paint(QPainter *painter) {
 
   if (m_cols <= 0 || m_rows <= 0 || m_cellWidth <= 0 || m_cellHeight <= 0) return;
 
-  // Update render state from terminal
-  ghostty_render_state_update(m_renderState, m_terminal);
+  // Update render state from terminal. The GUI thread is the only caller of
+  // update/iterate, so the snapshot stays valid while we draw this frame.
+  {
+    std::lock_guard<std::mutex> lock(m_terminalMutex);
+    ghostty_render_state_update(m_renderState, m_terminal);
+  }
 
+  // The row iterator must be allocated first and then populated by the render
+  // state; ghostty_render_state_get() does not allocate it. Passing a null
+  // handle returns GHOSTTY_INVALID_VALUE, which used to make paint() bail
+  // before drawing any cells.
   GhosttyRenderStateRowIterator iter = nullptr;
-  GhosttyResult r = ghostty_render_state_get(
-    m_renderState, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &iter);
+  GhosttyResult r = ghostty_render_state_row_iterator_new(nullptr, &iter);
   if (r != GHOSTTY_SUCCESS || !iter) return;
+  r = ghostty_render_state_get(
+    m_renderState, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &iter);
+  if (r != GHOSTTY_SUCCESS) {
+    ghostty_render_state_row_iterator_free(iter);
+    return;
+  }
 
   GhosttyRenderStateRowCells cells = nullptr;
   ghostty_render_state_row_cells_new(nullptr, &cells);
 
   QFont font(m_fontFamily, m_fontSize);
 
-  // Only iterate dirty rows for efficiency
-  uint16_t dirtyRow = 0;
-  while (ghostty_render_state_row_iterator_next_dirty(iter, &dirtyRow)) {
+  // Redraw every row each frame. QQuickPaintedItem repaints from scratch, so
+  // skipping clean rows would erase previously drawn text on frames where no
+  // new PTY data arrived (the render state's dirty flags are already cleared).
+  while (ghostty_render_state_row_iterator_next(iter)) {
     // Get row viewport y position
     int rowY = 0;
     ghostty_render_state_row_get(iter, GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y, &rowY);
@@ -427,9 +455,8 @@ void TerminalItem::paint(QPainter *painter) {
   ghostty_render_state_clean(m_renderState);
 }
 
-void TerminalItem::geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry) {
-  Q_UNUSED(newGeometry);
-  Q_UNUSED(oldGeometry);
+void TerminalItem::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) {
+  QQuickPaintedItem::geometryChange(newGeometry, oldGeometry);
   updateCellGeometry();
   update();
   geometryChangedSignal();
@@ -461,25 +488,66 @@ void TerminalItem::encodeFocus(bool gained) {
   }
 }
 
+// Modifier bits passed between QML/C++: shift=1, ctrl=2, alt=4, meta=8.
+static int qtModsToBits(Qt::KeyboardModifiers mods) {
+  int bits = 0;
+  if (mods & Qt::ShiftModifier) bits |= 1;
+  if (mods & Qt::ControlModifier) bits |= 2;
+  if (mods & Qt::AltModifier) bits |= 4;
+  if (mods & Qt::MetaModifier) bits |= 8;
+  return bits;
+}
+
+// libghostty-vt's key encoder needs the UTF-8 text of printable keys; without
+// it, encoding a plain letter returns success but writes zero bytes.
+static QString printableKeyText(int key, const QString &text) {
+  if (!text.isEmpty()) return text;
+  if (key >= Qt::Key_A && key <= Qt::Key_Z) return QString(QChar(key + ('a' - 'A')));
+  if (key >= Qt::Key_0 && key <= Qt::Key_9) return QString(QChar(key));
+  if (key == Qt::Key_Space) return QStringLiteral(" ");
+  return QString();
+}
+
+void TerminalItem::keyPressEvent(QKeyEvent *event) {
+  encodeKey(event->key(), printableKeyText(event->key(), event->text()),
+            qtModsToBits(event->modifiers()), true);
+}
+
+void TerminalItem::keyReleaseEvent(QKeyEvent *event) {
+  encodeKey(event->key(), printableKeyText(event->key(), event->text()),
+            qtModsToBits(event->modifiers()), false);
+}
+
 void TerminalItem::keyPress(int key, int mods, bool pressed, bool repeat) {
   Q_UNUSED(repeat);
-  encodeKey(key, mods, pressed);
+  encodeKey(key, printableKeyText(key, QString()), mods, pressed);
 }
 
 void TerminalItem::keyRelease(int key, int mods, bool pressed) {
   Q_UNUSED(pressed);
-  encodeKey(key, mods, false);
+  encodeKey(key, printableKeyText(key, QString()), mods, false);
 }
 
-void TerminalItem::encodeKey(int key, int mods, bool pressed) {
+void TerminalItem::encodeKey(int key, const QString &text, int mods, bool pressed) {
   if (!m_terminal || !m_keyEncoder || !m_running) return;
 
-  ghostty_key_encoder_setopt_from_terminal(m_keyEncoder, m_terminal);
+  {
+    std::lock_guard<std::mutex> lock(m_terminalMutex);
+    ghostty_key_encoder_setopt_from_terminal(m_keyEncoder, m_terminal);
+  }
 
   GhosttyKeyEvent event = nullptr;
   ghostty_key_event_new(nullptr, &event);
 
   ghostty_key_event_set_action(event, pressed ? GHOSTTY_KEY_ACTION_PRESS : GHOSTTY_KEY_ACTION_RELEASE);
+
+  // Only printable text belongs here; control characters and function keys
+  // must be left unset so the encoder uses the logical key instead.
+  const QByteArray utf8 = text.toUtf8();
+  if (!utf8.isEmpty() && utf8.length() == 1 &&
+      (uchar)utf8.at(0) >= 0x20 && (uchar)utf8.at(0) != 0x7f) {
+    ghostty_key_event_set_utf8(event, utf8.constData(), (size_t)utf8.length());
+  }
 
   GhosttyKey gk = GHOSTTY_KEY_UNIDENTIFIED;
   switch (key) {
@@ -524,10 +592,10 @@ void TerminalItem::encodeKey(int key, int mods, bool pressed) {
   ghostty_key_event_set_key(event, gk);
 
   GhosttyMods gmods = 0;
-  if (mods & Qt::ShiftModifier) gmods = (GhosttyMods)(gmods | GHOSTTY_MODS_SHIFT);
-  if (mods & Qt::ControlModifier) gmods = (GhosttyMods)(gmods | GHOSTTY_MODS_CTRL);
-  if (mods & Qt::AltModifier) gmods = (GhosttyMods)(gmods | GHOSTTY_MODS_ALT);
-  if (mods & Qt::MetaModifier) gmods = (GhosttyMods)(gmods | GHOSTTY_MODS_SUPER);
+  if (mods & 1) gmods = (GhosttyMods)(gmods | GHOSTTY_MODS_SHIFT);
+  if (mods & 2) gmods = (GhosttyMods)(gmods | GHOSTTY_MODS_CTRL);
+  if (mods & 4) gmods = (GhosttyMods)(gmods | GHOSTTY_MODS_ALT);
+  if (mods & 8) gmods = (GhosttyMods)(gmods | GHOSTTY_MODS_SUPER);
   ghostty_key_event_set_mods(event, gmods);
 
   char buf[256];
@@ -543,7 +611,10 @@ void TerminalItem::encodeKey(int key, int mods, bool pressed) {
 void TerminalItem::mousePress(qreal x, qreal y, int button, int mods) {
   Q_UNUSED(mods);
   if (!m_terminal || !m_mouseEncoder || !m_running) return;
-  ghostty_mouse_encoder_setopt_from_terminal(m_mouseEncoder, m_terminal);
+  {
+    std::lock_guard<std::mutex> lock(m_terminalMutex);
+    ghostty_mouse_encoder_setopt_from_terminal(m_mouseEncoder, m_terminal);
+  }
 
   GhosttyMouseEvent event = nullptr;
   ghostty_mouse_event_new(nullptr, &event);
@@ -569,7 +640,10 @@ void TerminalItem::mousePress(qreal x, qreal y, int button, int mods) {
 void TerminalItem::mouseRelease(qreal x, qreal y, int button, int mods) {
   Q_UNUSED(mods);
   if (!m_terminal || !m_mouseEncoder || !m_running) return;
-  ghostty_mouse_encoder_setopt_from_terminal(m_mouseEncoder, m_terminal);
+  {
+    std::lock_guard<std::mutex> lock(m_terminalMutex);
+    ghostty_mouse_encoder_setopt_from_terminal(m_mouseEncoder, m_terminal);
+  }
 
   GhosttyMouseEvent event = nullptr;
   ghostty_mouse_event_new(nullptr, &event);
@@ -594,7 +668,10 @@ void TerminalItem::mouseRelease(qreal x, qreal y, int button, int mods) {
 void TerminalItem::mouseWheel(qreal x, qreal y, qreal deltaX, qreal deltaY) {
   Q_UNUSED(x); Q_UNUSED(y); Q_UNUSED(deltaX);
   if (!m_terminal || !m_mouseEncoder || !m_running) return;
-  ghostty_mouse_encoder_setopt_from_terminal(m_mouseEncoder, m_terminal);
+  {
+    std::lock_guard<std::mutex> lock(m_terminalMutex);
+    ghostty_mouse_encoder_setopt_from_terminal(m_mouseEncoder, m_terminal);
+  }
 
   GhosttyMouseEvent event = nullptr;
   ghostty_mouse_event_new(nullptr, &event);

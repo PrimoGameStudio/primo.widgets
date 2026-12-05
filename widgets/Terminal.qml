@@ -14,6 +14,8 @@ Item {
   property var themePalette: []
   property bool workspaceVisible: true
 
+  signal focusRequested()
+
   readonly property bool enabled: widgetSettings.enabled === true
   readonly property real xRatio: (typeof widgetSettings.xRatio === "number") ? widgetSettings.xRatio : 0.5
   readonly property real yRatio: (typeof widgetSettings.yRatio === "number") ? widgetSettings.yRatio : 0.5
@@ -47,10 +49,9 @@ Item {
     // Focus follows the workspace-visible state; clicking the pane focuses it.
     focus: root.enabled && root.workspaceVisible
 
-    // Forward QML key events to the terminal item.
-    Keys.enabled: focus
-    Keys.onPressed: terminal.keyPress(key, (shiftModifier ? 1 : 0) | (controlModifier ? 2 : 0) | (altModifier ? 4 : 0) | (metaModifier ? 8 : 0), true, isAutoRepeat)
-    Keys.onReleased: terminal.keyRelease(key, (shiftModifier ? 1 : 0) | (controlModifier ? 2 : 0) | (altModifier ? 4 : 0) | (metaModifier ? 8 : 0), false)
+    // Key events are handled by TerminalItem::keyPressEvent/keyReleaseEvent in
+    // C++ so the real character text (needed by libghostty-vt's encoder) is
+    // preserved; a QML Keys handler would also duplicate each event.
 
     // Forward mouse events.
     MouseArea {
@@ -59,7 +60,22 @@ Item {
       onPressed: terminal.mousePress(mouse.x, mouse.y, mouse.button, (mouse.modifiers & Qt.ShiftModifier ? 1 : 0) | (mouse.modifiers & Qt.ControlModifier ? 2 : 0) | (mouse.modifiers & Qt.AltModifier ? 4 : 0) | (mouse.modifiers & Qt.MetaModifier ? 8 : 0))
       onReleased: terminal.mouseRelease(mouse.x, mouse.y, mouse.button, (mouse.modifiers & Qt.ShiftModifier ? 1 : 0) | (mouse.modifiers & Qt.ControlModifier ? 2 : 0) | (mouse.modifiers & Qt.AltModifier ? 4 : 0) | (mouse.modifiers & Qt.MetaModifier ? 8 : 0))
       onWheel: terminal.mouseWheel(mouse.x, mouse.y, wheel.angleDeltaX, wheel.angleDeltaY)
-      onClicked: terminal.focusIn()
+      onClicked: {
+        terminal.focusIn()
+        root.focusRequested()
+      }
+    }
+
+    // Surface backend errors instead of silently painting a blank panel.
+    Text {
+      anchors.centerIn: parent
+      visible: terminal.lastError.length > 0
+      text: terminal.lastError
+      color: terminal.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Math.max(10, root.fontSize)
+      wrapMode: Text.Wrap
+      horizontalAlignment: Text.AlignHCenter
     }
   }
 }
