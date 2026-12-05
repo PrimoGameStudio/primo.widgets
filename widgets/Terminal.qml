@@ -2,28 +2,29 @@ import QtQuick
 import Primo.Terminal
 
 // Terminal widget - an interactive terminal emulator on the desktop layer.
-// Backed by a C++ QML plugin (Primo.Terminal.TerminalItem) that owns a PTY,
-// runs the user's shell, and renders the terminal state via libghostty-vt.
-// Displayed on the Bottom layer with click-to-focus input; keystrokes are
-// only delivered to the terminal when it has focus.
+// Supports split panes (horizontal/vertical) and multiple tabs with a tab bar.
+// Backed by C++ QML plugin (Primo.Terminal.TerminalItem) via TerminalPane.qml.
+// Displayed on the Bottom layer with click-to-focus input.
 Item {
   id: root
-
-  property var widgetSettings: ({})
-  property color themeColor: "#ffffff"
-  property var themePalette: []
-  property bool workspaceVisible: true
 
   signal focusRequested()
 
   // Keyboard shortcuts: Esc hides the find bar / clears search.
   // Ctrl+F is intercepted in C++ (keyPressEvent) and emitted as findRequested().
+  // Ctrl+L clears the screen (handled in C++).
+  // Ctrl+Shift+N creates a new tab (handled in C++).
   Keys.enabled: true
   Keys.onPressed: {
     if (event.key === Qt.Key_Escape && root.findVisible) {
       event.accepted = true
       root.findVisible = false
-      terminal.clearSearch()
+      if (root.focusedPane) root.focusedPane.clearSearch()
+    }
+    if ((event.modifiers & Qt.ControlModifier) && (event.modifiers & Qt.ShiftModifier) &&
+        event.key === Qt.Key_N) {
+      event.accepted = true
+      root.newTab()
     }
   }
 
@@ -48,11 +49,38 @@ Item {
     return -1 // follow the terminal's DECSCUSR
   }
 
-  // Copy toast: shown briefly when text is copied to the clipboard.
-  property bool copyToastVisible: false
-  property string copyToastText: "Copied"
+  // Tab model: each tab has a title and a list of panes.
+  // Each pane has its own shell/font/etc. settings (overrides widget defaults).
+  property var tabs: [
+    {
+      id: 0,
+      title: "Terminal",
+      panes: [
+        { shell: root.shell, fontFamily: root.fontFamily, fontSize: root.fontSize,
+          lineHeight: root.lineHeight, padding: root.padding,
+          cursorStyle: root.cursorStyle, cursorBlink: root.cursorBlink }
+      ]
+    }
+  ]
+  property int activeTab: 0
 
-  // Find-in-terminal overlay.
+  // Split direction for the active tab's pane layout: "none", "horizontal", "vertical".
+  property string splitDirection: "none"
+
+  // The currently focused TerminalPane (set by each pane's focusRequested signal).
+  property var focusedPane: null
+
+  // Whether the widget is visible on the current workspace (set by Service.qml).
+  property bool workspaceVisible: true
+
+  // Theme colors (set by Service.qml).
+  property color themeColor: "#ffffff"
+  property var themePalette: []
+
+  // Per-widget settings from config (set by Service.qml).
+  property var widgetSettings: ({})
+
+  // Find-in-terminal overlay (applies to focused pane).
   property bool findVisible: false
   property string findText: ""
 
@@ -62,409 +90,303 @@ Item {
   y: parent ? Math.round(parent.height * root.yRatio - height / 2) : 0
   // No `visible:` binding here on purpose: Service.qml owns visibility so it
   // can AND in the per-workspace gate.
-  // Opacity is applied once, on TerminalItem (see below); do not set it here
-  // or it would compound with TerminalItem's own opacity.
 
-  TerminalItem {
-    id: terminal
+  // The active tab's panes (re-computed when tabs or activeTab changes).
+  property var activePanes: tabs[activeTab] ? tabs[activeTab].panes : []
 
+  // ------------------------------------------------------------------
+  // Pane layout components for the active tab.
+  // ------------------------------------------------------------------
+
+  Component {
+    id: singlePaneComponent
+    TerminalPane {
+      anchors.fill: parent
+      settings: root.activePanes.length > 0 ? root.activePanes[0] : {}
+      themeColor: root.themeColor
+      themePalette: root.themePalette
+      workspaceVisible: root.enabled
+      onFocusRequested: {
+        root.focusedPane = terminal
+      }
+      onFindRequested: root.showFindBar()
+    }
+  }
+
+  Component {
+    id: splitHorizontalComponent
+    Row {
+      anchors.fill: parent
+      spacing: 1
+      Repeater {
+        model: root.activePanes
+        TerminalPane {
+          width: parent.width / model.count
+          height: parent.height
+          settings: modelData
+          themeColor: root.themeColor
+          themePalette: root.themePalette
+          workspaceVisible: root.enabled
+          onFocusRequested: {
+            root.focusedPane = terminal
+          }
+          onFindRequested: root.showFindBar()
+        }
+      }
+    }
+  }
+
+  Component {
+    id: splitVerticalComponent
+    Column {
+      anchors.fill: parent
+      spacing: 1
+      Repeater {
+        model: root.activePanes
+        TerminalPane {
+          width: parent.width
+          height: parent.height / model.count
+          settings: modelData
+          themeColor: root.themeColor
+          themePalette: root.themePalette
+          workspaceVisible: root.enabled
+          onFocusRequested: {
+            root.focusedPane = terminal
+          }
+          onFindRequested: root.showFindBar()
+        }
+      }
+    }
+  }
+
+  Loader {
+    id: paneLoader
     anchors.fill: parent
-    enabled: root.enabled && root.workspaceVisible
-    shell: root.shell
-    fontFamily: root.fontFamily
-    fontSize: root.fontSize
-    foreground: root.themePalette.length > 1 ? root.themePalette[1] : root.themeColor
-    background: root.themePalette.length > 0 ? root.themePalette[0] : "#1e1e2e"
-    opacity: root.opacityVal
-    lineHeight: root.lineHeight
-    padding: root.padding
-    cursorStyle: root.cursorStyle
-    cursorBlink: root.cursorBlink
+    sourceComponent: (activePanes.length <= 1 || splitDirection === "none")
+      ? singlePaneComponent
+      : (splitDirection === "horizontal" ? splitHorizontalComponent : splitVerticalComponent)
+  }
 
-    // Focus follows the workspace-visible state; clicking the pane focuses it.
-    focus: root.enabled && root.workspaceVisible
+  // ------------------------------------------------------------------
+  // Tab bar - shown when there is more than one tab.
+  // ------------------------------------------------------------------
+  Rectangle {
+    id: tabBar
+    anchors.top: parent.top
+    anchors.left: parent.left
+    anchors.right: parent.right
+    height: 24
+    color: "#000000"
+    opacity: 0.8
+    visible: root.tabs.length > 1
 
-    // Key events are handled by TerminalItem::keyPressEvent/keyReleaseEvent in
-    // C++ so the real character text (needed by libghostty-vt's encoder) is
-    // preserved; a QML Keys handler would also duplicate each event.
-
-    // Mouse: press/release/drag/wheel are forwarded to the C++ item, which
-    // handles local text selection when the app hasn't enabled mouse tracking.
-    MouseArea {
-      id: mouse
+    Row {
       anchors.fill: parent
-      hoverEnabled: true
-      enabled: root.enabled && root.workspaceVisible
-      acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
-      property int mods: (mouse.modifiers & Qt.ShiftModifier ? 1 : 0)
-        | (mouse.modifiers & Qt.ControlModifier ? 2 : 0)
-        | (mouse.modifiers & Qt.AltModifier ? 4 : 0)
-        | (mouse.modifiers & Qt.MetaModifier ? 8 : 0)
-      onPressed: terminal.mousePress(mouse.x, mouse.y, mouse.button, mods)
-      onReleased: terminal.mouseRelease(mouse.x, mouse.y, mouse.button, mods)
-      onPositionChanged: {
-        if (mouse.buttons !== Qt.NoButton)
-          terminal.mouseMove(mouse.x, mouse.y, mouse.buttons, mods)
+      spacing: 0
+
+      Repeater {
+        model: root.tabs
+        Rectangle {
+          id: tabButton
+          width: 120
+          height: 24
+          color: (model.index === root.activeTab)
+            ? (root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor)
+            : "#2a2a3e"
+          Text {
+            anchors.centerIn: parent
+            text: model.title
+            color: (model.index === root.activeTab) ? "#000000" : "#cccccc"
+            font.pixelSize: 10
+            elide: Text.ElideRight
+          }
+          MouseArea {
+            anchors.fill: parent
+            onClicked: root.activeTab = model.index
+          }
+        }
       }
-      onWheel: terminal.mouseWheel(mouse.x, mouse.y, wheel.angleDeltaX, wheel.angleDeltaY)
-      onClicked: {
-        terminal.focusIn()
-        root.focusRequested()
-      }
-    }
 
-    // Focus affordance: a thin accent border when the pane owns the keyboard.
-    Rectangle {
-      anchors.fill: parent
-      color: "transparent"
-      border.width: terminal.focused ? 2 : 0
-      border.color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
-      opacity: 0.75
-      visible: terminal.focused
-    }
-
-    // Surface backend errors instead of silently painting a blank panel.
-    Text {
-      anchors.centerIn: parent
-      visible: terminal.lastError.length > 0
-      text: terminal.lastError
-      color: terminal.foreground
-      font.family: root.fontFamily
-      font.pixelSize: Math.max(10, root.fontSize)
-      wrapMode: Text.Wrap
-      horizontalAlignment: Text.AlignHCenter
-    }
-
-    // Shell exited: offer a one-click restart.
-    Rectangle {
-      anchors.centerIn: parent
-      visible: terminal.enabled && !terminal.processRunning && terminal.lastError.length === 0
-      width: Math.min(parent.width - 40, 320)
-      height: 96
-      radius: 8
-      color: root.themePalette.length > 0 ? root.themePalette[0] : "#1e1e2e"
-      border.width: 1
-      border.color: root.themePalette.length > 1 ? root.themePalette[1] : root.themeColor
-
-      Column {
-        anchors.centerIn: parent
-        spacing: 8
+      // New tab button (+)
+      Rectangle {
+        width: 24
+        height: 24
+        color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
         Text {
-          anchors.horizontalCenter: parent.horizontalCenter
-          text: terminal.exitCode >= 0
-            ? "Shell exited (code " + terminal.exitCode + ")"
-            : terminal.exitCode < 0
-              ? "Shell terminated (signal " + (-terminal.exitCode) + ")"
-              : "Shell exited"
-          color: root.themePalette.length > 1 ? root.themePalette[1] : root.themeColor
-          font.family: root.fontFamily
-          font.pixelSize: Math.max(11, root.fontSize)
+          anchors.centerIn: parent
+          text: "+"
+          color: "#000000"
+          font.pixelSize: 14
         }
-        Row {
-          anchors.horizontalCenter: parent.horizontalCenter
-          spacing: 12
-          Rectangle {
-            width: 90
-            height: 30
-            radius: 5
-            color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
-            Text {
-              anchors.centerIn: parent
-              text: "Restart"
-              color: root.themePalette.length > 0 ? root.themePalette[0] : "#1e1e2e"
-              font.family: root.fontFamily
-              font.pixelSize: Math.max(10, root.fontSize - 2)
-            }
-            MouseArea {
-              anchors.fill: parent
-              onClicked: {
-                terminal.restart()
-                root.focusRequested()
-              }
-            }
-          }
-          Rectangle {
-            width: 90
-            height: 30
-            radius: 5
-            color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
-            Text {
-              anchors.centerIn: parent
-              text: "Reset"
-              color: root.themePalette.length > 0 ? root.themePalette[0] : "#1e1e2e"
-              font.family: root.fontFamily
-              font.pixelSize: Math.max(10, root.fontSize - 2)
-            }
-            MouseArea {
-              anchors.fill: parent
-              onClicked: {
-                terminal.reset()
-                root.focusRequested()
-              }
-            }
-          }
+        MouseArea {
+          anchors.fill: parent
+          onClicked: root.newTab()
         }
       }
     }
+  }
 
-    // Copy toast - brief confirmation when text is copied.
-    Rectangle {
-      id: copyToast
-      anchors.horizontalCenter: parent.horizontalCenter
-      anchors.top: parent.top
-      anchors.topMargin: 10
-      visible: root.copyToastVisible
-      width: 200
-      height: 30
-      radius: 6
-      color: "#000000"
-      opacity: 0.8
-      Behavior on opacity { NumberAnimation { duration: 150 } }
+  // ------------------------------------------------------------------
+  // Find bar overlay - appears on Ctrl+F, Esc to hide. Applies to focused pane.
+  // ------------------------------------------------------------------
+  Rectangle {
+    id: findBar
+    anchors.horizontalCenter: parent.horizontalCenter
+    anchors.top: parent.top
+    anchors.topMargin: 10
+    visible: root.findVisible
+    width: 320
+    height: 30
+    radius: 6
+    color: "#000000"
+    opacity: 0.85
+    Behavior on opacity { NumberAnimation { duration: 150 } }
 
-      Text {
-        anchors.centerIn: parent
-        text: root.copyToastText
-        color: "#ffffff"
+    Row {
+      anchors.centerIn: parent
+      spacing: 6
+
+      TextInput {
+        id: findInput
+        width: 200
+        height: 24
+        text: root.findText
         font.family: root.fontFamily
         font.pixelSize: Math.max(10, root.fontSize - 2)
-        wrapMode: Text.WordWrap
-      }
-    }
-
-    // New-output indicator: shown when scrolled up and new output has arrived.
-    // Clicking it jumps back to the bottom.
-    Rectangle {
-      id: newOutputIndicator
-      anchors.right: parent.right
-      anchors.bottom: parent.bottom
-      anchors.rightMargin: 10
-      anchors.bottomMargin: 10
-      visible: terminal.newOutputPending && terminal.scrollOffset > 0
-      width: 100
-      height: 30
-      radius: 6
-      color: "#000000"
-      opacity: 0.75
-      Behavior on opacity { NumberAnimation { duration: 150 } }
-
-      Column {
-        anchors.centerIn: parent
-        spacing: 2
-        Text {
-          text: "New output"
-          color: "#ffffff"
-          font.family: root.fontFamily
-          font.pixelSize: Math.max(9, root.fontSize - 3)
+        color: "#ffffff"
+        onTextChanged: {
+          root.findText = text
+          if (root.focusedPane) root.focusedPane.setSearchNeedle(text)
         }
-        Text {
-          text: "↓ to bottom"
-          color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
-          font.family: root.fontFamily
-          font.pixelSize: Math.max(8, root.fontSize - 4)
+        Keys.onReturnPressed: {
+          if (root.focusedPane) root.focusedPane.setSearchNeedle(text)
+        }
+        Keys.onPressed: {
+          if (event.key === Qt.Key_Escape) {
+            event.accepted = true
+            root.findVisible = false
+            if (root.focusedPane) root.focusedPane.clearSearch()
+          }
         }
       }
 
-      MouseArea {
-        anchors.fill: parent
-        onClicked: {
-          terminal.scrollToBottom()
-          root.focusRequested()
-        }
-      }
-    }
-
-    // Scrollbar on the right edge, only when there is scrollback.
-    Rectangle {
-      id: scrollbar
-      anchors.right: parent.right
-      anchors.top: parent.top
-      anchors.bottom: parent.bottom
-      width: 10
-      visible: terminal.scrollMax > 0
-      color: "transparent"
-
-      // Track
+      // Next match button
       Rectangle {
-        anchors.fill: parent
-        color: "#2a2a3e"
-        opacity: 0.35
+        id: findNext
+        width: 30
+        height: 24
         radius: 4
-        anchors.margins: 2
-        anchors.rightMargin: 2
-        anchors.leftMargin: 2
-        anchors.topMargin: 2
-        anchors.bottomMargin: 2
-      }
-
-      // Thumb - draggable, size reflects visible fraction of scrollback.
-      Rectangle {
-        id: scrollThumb
-        width: 8
-        height: Math.max(24, parent.height * terminal.rows / Math.max(1, terminal.rows + terminal.scrollMax))
-        anchors.right: parent.right
-        anchors.rightMargin: 2
-        color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
-        opacity: 0.6
-        radius: 4
-        y: terminal.scrollMax > 0 && parent.height > 0
-          ? (terminal.scrollOffset / terminal.scrollMax) * (parent.height - height)
-          : 0
-
+        color: "#444444"
+        Text {
+          anchors.centerIn: parent
+          text: "▼"
+          color: "#000000"
+          font.pixelSize: 12
+        }
         MouseArea {
-          id: scrollDrag
           anchors.fill: parent
-          hoverEnabled: true
-          acceptedButtons: Qt.LeftButton
-          property real startY: 0
-          property int startOffset: 0
-          onPressed: {
-            startY = mouse.y
-            startOffset = terminal.scrollOffset
-          }
-          onPositionChanged: {
-            if (mouse.buttons & Qt.LeftButton && parent.height > scrollThumb.height) {
-              const dragDelta = mouse.y - startY
-              const scrollChange = (dragDelta / (parent.height - scrollThumb.height)) * terminal.scrollMax
-              terminal.scrollViewport(Math.round(scrollChange))
-              startY = mouse.y
-            }
-          }
-          onEntered: scrollThumb.opacity = 0.8
-          onExited: scrollThumb.opacity = 0.6
-        }
-      }
-
-      // Click the track (left button only) to jump to that position.
-      MouseArea {
-        anchors.fill: parent
-        enabled: terminal.scrollMax > 0
-        acceptedButtons: Qt.LeftButton
-        onPressed: {
-          if (!scrollDrag.contains(mouse.x, mouse.y) && parent.height > scrollThumb.height) {
-            const frac = (mouse.y - 2) / Math.max(1, parent.height - 4)
-            const target = Math.round(frac * terminal.scrollMax)
-            terminal.scrollViewport(terminal.scrollOffset - target)
-            scrollThumb.y = Math.max(0, Math.min(parent.height - scrollThumb.height, mouse.y - scrollThumb.height / 2))
+          onClicked: {
+            if (root.focusedPane) root.focusedPane.searchNext()
           }
         }
       }
-    }
 
-    onCopied: {
-      root.copyToastTimer.restart()
-      root.copyToastVisible = true
-    }
-
-    onSearchChanged: {
-      root.findText = terminal.searchActive ? root.findText : ""
-    }
-
-    onFindRequested: {
-      root.findVisible = true
-      findInput.focus = true
-    }
-  }
-
-// Find bar overlay - appears on Ctrl+F, Esc to hide.
-Rectangle {
-  id: findBar
-  anchors.horizontalCenter: parent.horizontalCenter
-  anchors.top: parent.top
-  anchors.topMargin: 10
-  visible: root.findVisible
-  width: 320
-  height: 30
-  radius: 6
-  color: "#000000"
-  opacity: 0.85
-  Behavior on opacity { NumberAnimation { duration: 150 } }
-
-  Row {
-    anchors.centerIn: parent
-    spacing: 6
-
-    TextInput {
-      id: findInput
-      width: 200
-      height: 24
-      text: root.findText
-      font.family: root.fontFamily
-      font.pixelSize: Math.max(10, root.fontSize - 2)
-      color: "#ffffff"
-      onTextChanged: {
-        root.findText = text
-        terminal.setSearchNeedle(text)
-      }
-      Keys.onReturnPressed: terminal.setSearchNeedle(text)
-      Keys.onPressed: {
-        if (event.key === Qt.Key_Escape) {
-          event.accepted = true
-          root.findVisible = false
-          terminal.clearSearch()
+      // Previous match button
+      Rectangle {
+        id: findPrev
+        width: 30
+        height: 24
+        radius: 4
+        color: "#444444"
+        Text {
+          anchors.centerIn: parent
+          text: "▲"
+          color: "#000000"
+          font.pixelSize: 12
+        }
+        MouseArea {
+          anchors.fill: parent
+          onClicked: {
+            if (root.focusedPane) root.focusedPane.searchPrev()
+          }
         }
       }
-    }
 
-    // Next match button
-    Rectangle {
-      id: findNext
-      width: 30
-      height: 24
-      radius: 4
-      color: terminal.searchActive ? (root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor) : "#444444"
-      opacity: terminal.searchActive ? 0.8 : 0.4
       Text {
-        anchors.centerIn: parent
-        text: "▼"
-        color: "#000000"
-        font.pixelSize: 12
+        text: root.focusedPane && root.focusedPane.searchActive
+          ? (root.focusedPane.searchSelectedIndex + 1) + " of " + root.focusedPane.searchTotalMatches
+          : ""
+        color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
+        font.family: root.fontFamily
+        font.pixelSize: Math.max(9, root.fontSize - 3)
+        opacity: 0.8
       }
-      MouseArea {
-        anchors.fill: parent
-        enabled: terminal.searchActive
-        onClicked: terminal.searchNext()
-      }
-    }
-
-    // Previous match button
-    Rectangle {
-      id: findPrev
-      width: 30
-      height: 24
-      radius: 4
-      color: terminal.searchActive ? (root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor) : "#444444"
-      opacity: terminal.searchActive ? 0.8 : 0.4
-      Text {
-        anchors.centerIn: parent
-        text: "▲"
-        color: "#000000"
-        font.pixelSize: 12
-      }
-      MouseArea {
-        anchors.fill: parent
-        enabled: terminal.searchActive
-        onClicked: terminal.searchPrev()
-      }
-    }
-
-    Text {
-      text: terminal.searchActive
-        ? (terminal.searchSelectedIndex + 1) + " of " + terminal.searchTotalMatches
-        : ""
-      color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
-      font.family: root.fontFamily
-      font.pixelSize: Math.max(9, root.fontSize - 3)
-      opacity: 0.8
     }
   }
+
+  // ------------------------------------------------------------------
+  // Actions
+  // ------------------------------------------------------------------
+
+  // Create a new tab with a single pane using default settings.
+  function newTab() {
+    var newId = root.tabs.length
+    var newTabs = root.tabs.slice()
+    newTabs.push({
+      id: newId,
+      title: "Terminal " + (newId + 1),
+      panes: [
+        { shell: root.shell, fontFamily: root.fontFamily, fontSize: root.fontSize,
+          lineHeight: root.lineHeight, padding: root.padding,
+          cursorStyle: root.cursorStyle, cursorBlink: root.cursorBlink }
+      ]
+    })
+    root.tabs = newTabs
+    root.activeTab = root.tabs.length - 1
+    root.splitDirection = "none"
   }
 
-  // Hide the copy toast after a short delay.
-  Timer {
-    id: copyToastTimer
-    interval: 2000
-    repeat: false
-    running: false
-    onTriggered: root.copyToastVisible = false
+  // Split the active tab's pane layout.
+  function split(direction) {
+    var panes = root.tabs[root.activeTab].panes
+    if (panes.length === 0) return
+    if (direction === "horizontal" || direction === "vertical") {
+      var base = panes[0]
+      var newPanes = panes.slice()
+      newPanes.push({
+        shell: base.shell, fontFamily: base.fontFamily, fontSize: base.fontSize,
+        lineHeight: base.lineHeight, padding: base.padding,
+        cursorStyle: base.cursorStyle, cursorBlink: base.cursorBlink
+      })
+      var newTabs = root.tabs.slice()
+      newTabs[root.activeTab] = {
+        id: newTabs[root.activeTab].id,
+        title: newTabs[root.activeTab].title,
+        panes: newPanes
+      }
+      root.tabs = newTabs
+    }
+    root.splitDirection = direction
+  }
+
+  // Close a pane from the active tab.
+  function closePane(index) {
+    var panes = root.tabs[root.activeTab].panes
+    if (panes.length <= 1) return
+    panes.splice(index, 1)
+    if (panes.length === 1) root.splitDirection = "none"
+  }
+
+  // Close the active tab.
+  function closeTab() {
+    if (root.tabs.length <= 1) return
+    root.tabs.splice(root.activeTab, 1)
+    if (root.activeTab >= root.tabs.length) root.activeTab = root.tabs.length - 1
+  }
+
+  // Show the find bar and focus the input.
+  function showFindBar() {
+    root.findVisible = true
+    findInput.focus = true
   }
 }

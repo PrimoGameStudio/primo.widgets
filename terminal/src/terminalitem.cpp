@@ -1120,6 +1120,12 @@ void TerminalItem::keyPressEvent(QKeyEvent *event) {
     return;
   }
 
+  // Ctrl+Shift+N requests a new tab/pane.
+  if ((mods & 2) && (mods & 1) && event->key() == Qt::Key_N) {
+    Q_EMIT newTabRequested();
+    return;
+  }
+
   encodeKey(event->key(), printableKeyText(event->key(), event->text()), mods, true);
 }
 

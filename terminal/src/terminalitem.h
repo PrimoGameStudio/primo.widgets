@@ -128,6 +128,8 @@ signals:
   void searchChanged();
   // Emitted when the user presses Ctrl+F while the pane has focus.
   void findRequested();
+  // Emitted when the user presses Ctrl+Shift+N while the pane has focus.
+  void newTabRequested();
 
 public slots:
   // Input - called from QML (key events flow through keyPressEvent/
