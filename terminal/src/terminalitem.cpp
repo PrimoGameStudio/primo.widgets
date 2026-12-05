@@ -45,6 +45,8 @@ int pty_open(int *master_fd, int *slave_fd, pid_t *pid, const char *shell) {
     dup2(*slave_fd, STDOUT_FILENO);
     dup2(*slave_fd, STDERR_FILENO);
     if (*slave_fd > STDERR_FILENO) close(*slave_fd);
+    // Set TERM so programs like `clear` can look up terminfo capabilities.
+    setenv("TERM", "xterm-256color", 1);
     execl(shell, shell, (char *)NULL);
     _exit(127);
   }
