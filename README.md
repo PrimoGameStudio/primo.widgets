@@ -162,46 +162,53 @@ Top-center, compact, no animation:
 ### Terminal (`widgets.terminal`)
 
 An interactive terminal emulator widget rendered on the desktop layer. A PTY
-runs your shell (`$SHELL` by default, or a custom `shell` command), and the
-terminal state is rendered with libghostty-vt for accurate VT emulation,
-colors, and styles.
+runs your shell (`$SHELL` by default, or a custom `shell` command line such as
+`"bash -l"`), and the terminal state is rendered with libghostty-vt for
+accurate VT emulation, colors, and styles.
 
-The widget uses click-to-focus input: clicking the pane gives it keyboard
-focus, and keystrokes are only delivered while focused. When unfocused or
-hidden by a workspace rule, the PTY stops producing output but the shell
-session remains alive.
+The widget uses click-to-focus input: clicking a pane gives it keyboard focus,
+and keystrokes are only delivered while focused. A workspace-hidden pane keeps
+its shell session alive and keeps draining output, but stops rendering and
+accepting input. Switching tabs or changing the split direction reuses the
+same live panes, so sessions survive.
 
 It renders the terminal cursor (bar/block/underline/hollow block), wide
 characters and grapheme clusters, and SGR styling (bold, italic, faint,
-inverse, underline, strikethrough, overline, 256-color). Text selection works
-by dragging (double-click for word, triple-click for line); `Ctrl+Shift+C`
-copies to both the clipboard and the primary selection, `Ctrl+Shift+V`
-pastes, and middle-click pastes the primary selection. When the shell exits,
-a one-click restart appears showing the exit code or signal. A one-click
-`Reset` button (RIS / `ESC c`) appears alongside Restart when the shell has
-exited, and `reset` is also invokable from the C++ plugin.
+inverse, underline, strikethrough, overline, 256-color). The cursor blinks
+only while the pane owns focus. Received `BEL` characters flash the pane
+briefly. Cells carrying an OSC 8 hyperlink are underlined and can be opened
+with `Ctrl+click` (`xdg-open`).
 
-Scrollback: `Shift+PageUp`/`Shift+PageDown` and `Shift+wheel` scroll the
+**Selection and clipboard.** Drag to select (double-click for a word,
+triple-click for a line). `Ctrl+Shift+C` copies to both the clipboard and the
+primary selection; `Ctrl+Shift+V` pastes; middle-click pastes the primary
+selection. A brief "Copied" toast confirms each copy. Paste uses bracketed
+paste only when the running app enabled mode 2004. With mouse tracking enabled
+by a running program (e.g. `less --mouse`, vim), right-click and the wheel go
+to the program instead of being handled locally.
+
+**Scrollback.** `Shift+PageUp`/`Shift+PageDown` and `Shift+wheel` scroll the
 viewport back into history; any keypress returns to the bottom. Plain wheel
-scrolls the scrollback by default (unless the running app has enabled mouse
-tracking, in which case wheel events go to the app). A scrollbar on the
-right edge shows the scrollback position (drag the thumb or click the
-track to jump); when scrolled up and new output arrives, a "New output"
-indicator appears in the bottom-right — click it to jump back to the bottom.
-The cursor blinks only while the pane is focused. Received `BEL` characters
-flash the pane briefly. Cells carrying an OSC 8 hyperlink are underlined and
-can be opened with `Ctrl+click` (`xdg-open`). With mouse tracking enabled by a
-running program (e.g. `less --mouse`, vim), right-click is passed through to
-the program instead of copying. `Ctrl+Shift+C` copies to both the clipboard
-and the primary selection, `Ctrl+Shift+V` pastes, and middle-click pastes the
-primary selection; a brief "Copied" toast confirms each copy. When the shell
-exits, a one-click restart appears showing the exit code or signal.
+also scrolls scrollback unless the running app enabled mouse tracking. The
+scrollbar on the right edge shows the scrollback position (drag the thumb or
+click the track to jump); when scrolled up and new output arrives, a "New
+output" indicator appears in the bottom-right — click it to jump back down.
 
-Find-in-terminal: `Ctrl+F` opens a find bar (also dismiss with `Esc`). Search
-covers the visible screen and scrollback, case-insensitive for ASCII letters,
-and highlights all matches with the current match outlined. Use the ▼/▲
-buttons to jump to the next/previous match; the viewport scrolls to bring each
-match into view.
+**Find-in-terminal.** `Ctrl+F` opens the find bar (`Esc` closes it and returns
+focus to the pane). Search covers the visible screen and scrollback and
+highlights all matches, with the current match outlined. Use the ▼/▲ buttons
+to jump to the next/previous match; the viewport scrolls to bring each match
+into view.
+
+**Tabs and panes.** `Ctrl+Shift+N` opens a new tab, `Ctrl+Shift+D` /
+`Ctrl+Shift+E` split the active tab horizontally / vertically, and
+`Ctrl+Shift+W` closes the focused pane. Tabs have a `+` button and a `×` on
+each tab; split panes have a `×` in the top-right corner. `Ctrl+L` clears the
+emulator screen locally (it is not injected into the running program).
+
+**Shell exit.** A one-click Restart appears showing the exit code or signal,
+alongside a Reset button (RIS / `ESC c`). `reset` is also invokable from the
+C++ plugin.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -212,7 +219,7 @@ match into view.
 | `width` | `800` | Widget width px (≥200) |
 | `height` | `400` | Widget height px (≥100) |
 | `opacity` | `0.9` | 0–1 |
-| `shell` | `""` | `""`=`$SHELL`, or a custom shell command |
+| `shell` | `""` | `""`=`$SHELL`, or a custom shell command line |
 | `fontFamily` | `"monospace"` | Font family for terminal text |
 | `fontSize` | `14` | Font size in pixels |
 | `lineHeight` | `1.0` | Line-height multiplier (0.8–3) |
@@ -231,8 +238,9 @@ Centered on the desktop:
 ```
 
 The terminal widget requires the `Primo.Terminal` C++ QML plugin to be
-built and importable. Set `QML2_IMPORT_PATH` to include the plugin's `qml/`
-directory (e.g. `QML2_IMPORT_PATH="$HOME/.config/omarchy/plugins/primo.widgets/terminal/qml"`)
+built and importable. Run `bin/build-terminal` from the plugin directory to
+build it. Then set `QML2_IMPORT_PATH` to include the plugin's `qml/` directory
+(e.g. `QML2_IMPORT_PATH="$HOME/.config/omarchy/plugins/primo.widgets/terminal/qml"`)
 before launching the Omarchy shell, or install the module to a location in
 Qt's default import path.
 

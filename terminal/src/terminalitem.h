@@ -22,7 +22,7 @@ extern "C" {
 }
 
 // Forward declarations for PTY
-int pty_open(int *master_fd, int *slave_fd, pid_t *pid, const char *shell);
+int pty_open(int *master_fd, int *slave_fd, pid_t *pid, char *const argv[]);
 
 // Ghostty result helper
 inline void ghostty_check(GhosttyResult r, const char *what) {
@@ -40,8 +40,9 @@ class TerminalItem : public QQuickPaintedItem {
   Q_PROPERTY(qreal fontSize READ fontSize WRITE setFontSize NOTIFY themeChanged)
   Q_PROPERTY(QColor foreground READ foreground WRITE setForeground NOTIFY themeChanged)
   Q_PROPERTY(QColor background READ background WRITE setBackground NOTIFY themeChanged)
-  Q_PROPERTY(qreal opacity READ opacity WRITE setOpacity NOTIFY opacityChanged)
   Q_PROPERTY(bool enabled READ isEnabled WRITE setEnabled NOTIFY enabledChanged)
+  // Workspace-hidden panes keep the PTY alive but stop rendering and input.
+  Q_PROPERTY(bool suspended READ isSuspended WRITE setSuspended NOTIFY suspendedChanged)
   Q_PROPERTY(bool focused READ isFocused NOTIFY focusedChanged)
   Q_PROPERTY(int cols READ cols NOTIFY geometryChangedSignal)
   Q_PROPERTY(int rows READ rows NOTIFY geometryChangedSignal)
@@ -87,11 +88,11 @@ public:
   QColor background() const { return m_background; }
   void setBackground(const QColor &color);
 
-  qreal opacity() const { return m_opacity; }
-  void setOpacity(qreal opacity);
-
   bool isEnabled() const { return m_enabled; }
   void setEnabled(bool enabled);
+
+  bool isSuspended() const { return m_suspended; }
+  void setSuspended(bool suspended);
 
   bool isFocused() const { return m_focused; }
 
@@ -113,8 +114,8 @@ public:
 signals:
   void shellChanged();
   void themeChanged();
-  void opacityChanged();
   void enabledChanged();
+  void suspendedChanged();
   void focusedChanged();
   void geometryChangedSignal();
   void errorChanged();
@@ -130,6 +131,10 @@ signals:
   void findRequested();
   // Emitted when the user presses Ctrl+Shift+N while the pane has focus.
   void newTabRequested();
+  // Emitted for Ctrl+Shift+D / Ctrl+Shift+E.
+  void splitRequested(const QString &direction);
+  // Emitted for Ctrl+Shift+W.
+  void closePaneRequested();
 
 public slots:
   // Input - called from QML (key events flow through keyPressEvent/
@@ -157,6 +162,7 @@ public slots:
   // Scrollback
   void scrollViewport(int deltaRows); // positive = down, negative = up
   void scrollToBottom();
+  void scrollToOffset(int offset); // absolute row offset from the top of scrollback
   int scrollOffset() const { return m_scrollOffset; }
   int scrollMax() const;
   bool newOutputPending() const { return m_newOutputPending; }
@@ -187,11 +193,12 @@ private:
   QString m_shell;
   QString m_fontFamily;
   QFont m_font;
+  QFont m_styleFonts[4]; // index = bold (1) | italic (2)
   qreal m_fontSize;
   QColor m_foreground;
   QColor m_background;
-  qreal m_opacity;
   bool m_enabled;
+  bool m_suspended = false;
   bool m_focused;
   QString m_lastError;
   bool m_processRunning;
@@ -233,12 +240,14 @@ private:
   // Cached framebuffer: only dirty rows are redrawn into it each frame, then
   // it is blitted to the item. Keeps text from being erased between frames.
   QImage m_frame;
+  bool m_forceFullRedraw = false;
 
   // Scrollback: number of rows the viewport has been scrolled up from the
   // bottom (0 = at the bottom). Maintained via ghostty_terminal_scroll_viewport.
-  int m_scrollOffset = 0;
+  // Written on the GUI thread, sampled by the PTY reader thread.
+  std::atomic<int> m_scrollOffset{0};
   // True when new PTY output arrived while the viewport is scrolled up.
-  bool m_newOutputPending = false;
+  std::atomic<bool> m_newOutputPending{false};
   // Exit status of the last shell process: >=0 exit code, <0 = -signal, -1 = unknown/still running.
   int m_exitCode = -1;
 
@@ -247,10 +256,12 @@ private:
   std::atomic<bool> m_running;
   std::thread m_readerThread;
   std::mutex m_ptyMutex;
+  // Coalesces repaint requests from the reader thread.
+  std::atomic<bool> m_updatePending{false};
   // Serializes access to m_terminal between the PTY reader thread and the
   // GUI thread (paint, resize, input encoders). Mutable so const observers
   // (e.g. linkUriAt) can take it briefly for a consistent read.
-  mutable std::mutex m_terminalMutex;
+  mutable std::recursive_mutex m_terminalMutex;
 
   // libghostty-vt handles
   GhosttyTerminal m_terminal;
@@ -269,6 +280,8 @@ private:
   void clearError();
   void setError(const QString &err);
   QFont terminalFont() const;
+  void clearScreenLocal();
+  void updateCursorTimer();
 
   // Input encoding
   void encodeKey(int key, const QString &text, int mods, bool pressed);

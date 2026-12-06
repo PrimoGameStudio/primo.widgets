@@ -11,20 +11,13 @@ Item {
   signal focusRequested()
 
   // Keyboard shortcuts: Esc hides the find bar / clears search.
-  // Ctrl+F is intercepted in C++ (keyPressEvent) and emitted as findRequested().
-  // Ctrl+L clears the screen (handled in C++).
-  // Ctrl+Shift+N creates a new tab (handled in C++).
+  // Ctrl+F, Ctrl+L and the Ctrl+Shift shortcuts are intercepted in C++
+  // (keyPressEvent) and emitted as signals from TerminalItem.
   Keys.enabled: true
   Keys.onPressed: {
     if (event.key === Qt.Key_Escape && root.findVisible) {
       event.accepted = true
-      root.findVisible = false
-      if (root.focusedPane) root.focusedPane.clearSearch()
-    }
-    if ((event.modifiers & Qt.ControlModifier) && (event.modifiers & Qt.ShiftModifier) &&
-        event.key === Qt.Key_N) {
-      event.accepted = true
-      root.newTab()
+      root.hideFindBar()
     }
   }
 
@@ -49,26 +42,35 @@ Item {
     return -1 // follow the terminal's DECSCUSR
   }
 
+  // Stable, monotonic ids: pane objects are reused across tab switches so
+  // their shells survive.
+  property int nextUid: 1
+
   // Tab model: each tab has a title and a list of panes.
   // Each pane has its own shell/font/etc. settings (overrides widget defaults).
   property var tabs: [
     {
-      id: 0,
+      uid: 0,
       title: "Terminal",
       panes: [
-        { enabled: true, shell: root.shell, fontFamily: root.fontFamily, fontSize: root.fontSize,
+        { uid: 0, enabled: true, shell: root.shell, fontFamily: root.fontFamily, fontSize: root.fontSize,
           lineHeight: root.lineHeight, padding: root.padding,
           cursorStyle: root.cursorStyle, cursorBlink: root.cursorBlink }
       ]
     }
   ]
   property int activeTab: 0
+  readonly property int activeTabUid: tabs[activeTab] ? tabs[activeTab].uid : -1
 
   // Split direction for the active tab's pane layout: "none", "horizontal", "vertical".
   property string splitDirection: "none"
 
-  // The currently focused TerminalPane.
+  // The currently focused TerminalPane (set by each pane's focusRequested signal).
   property var focusedPane: null
+
+  // Live pane items, keyed by pane uid. Destroyed only when their tab/pane is
+  // actually closed — not when switching tabs or changing split direction.
+  property var paneItems: []
 
   // Whether the widget is visible on the current workspace (set by Service.qml).
   property bool workspaceVisible: true
@@ -91,72 +93,129 @@ Item {
   // No `visible:` binding here on purpose: Service.qml owns visibility so it
   // can AND in the per-workspace gate.
 
-  // The active tab's panes (re-computed when tabs or activeTab changes).
-  property var activePanes: tabs[activeTab] ? tabs[activeTab].panes : []
-
   // ------------------------------------------------------------------
-  // Pane layout components for the active tab.
+  // Pane objects (created once, reparented/resized on layout changes).
   // ------------------------------------------------------------------
 
   Component {
-    id: singlePaneComponent
+    id: paneComponent
     TerminalPane {
-      anchors.fill: parent
-      settings: root.activePanes.length > 0 ? root.activePanes[0] : {}
+      property int paneUid: -1
+      property int tabUid: -1
+
+      enabled: root.enabled && settings.enabled === true
+      suspended: tabUid !== root.activeTabUid || !root.workspaceVisible || !root.visible
+      opacityVal: root.opacityVal
       themeColor: root.themeColor
       themePalette: root.themePalette
       workspaceVisible: root.workspaceVisible
+
+      onFocusRequested: {
+        // Store the TerminalItem itself: the find bar calls its search API
+        // directly (setSearchNeedle/searchNext/clearSearch/...).
+        root.focusedPane = pane.terminalItem
+        root.focusRequested()
+      }
       onFindRequested: root.showFindBar()
+      onNewTabRequested: root.newTab()
+      onSplitRequested: root.split(direction)
+      onCloseRequested: root.closePaneAtUid(paneUid)
     }
   }
 
-  Component {
-    id: splitHorizontalComponent
-    Row {
-      anchors.fill: parent
-      spacing: 1
-      Repeater {
-        model: root.activePanes
-        TerminalPane {
-          width: parent.width / model.count
-          height: parent.height
-          settings: modelData
-          themeColor: root.themeColor
-          themePalette: root.themePalette
-          workspaceVisible: root.enabled
-          onFindRequested: root.showFindBar()
-        }
+  function makePaneSettings() {
+    return {
+      uid: root.nextUid++,
+      enabled: true,
+      shell: root.shell, fontFamily: root.fontFamily, fontSize: root.fontSize,
+      lineHeight: root.lineHeight, padding: root.padding,
+      cursorStyle: root.cursorStyle, cursorBlink: root.cursorBlink
+    }
+  }
+
+  function syncPaneItems() {
+    var desired = []
+    for (var t = 0; t < root.tabs.length; ++t) {
+      var tab = root.tabs[t]
+      for (var p = 0; p < tab.panes.length; ++p) {
+        desired.push({ uid: tab.panes[p].uid, tabUid: tab.uid, settings: tab.panes[p] })
       }
     }
+
+    // Destroy panes whose tab/pane was closed.
+    for (var i = root.paneItems.length - 1; i >= 0; --i) {
+      var keep = false
+      for (var d = 0; d < desired.length; ++d) {
+        if (desired[d].uid === root.paneItems[i].uid) { keep = true; break }
+      }
+      if (!keep) {
+        if (root.focusedPane === root.paneItems[i].item) root.focusedPane = null
+        root.paneItems[i].item.destroy()
+        root.paneItems.splice(i, 1)
+      }
+    }
+
+    // Create missing panes; update existing ones in place.
+    for (var d = 0; d < desired.length; ++d) {
+      var entry = null
+      for (var i = 0; i < root.paneItems.length; ++i) {
+        if (root.paneItems[i].uid === desired[d].uid) { entry = root.paneItems[i]; break }
+      }
+      if (!entry) {
+        var obj = paneComponent.createObject(root, {
+          paneUid: desired[d].uid,
+          tabUid: desired[d].tabUid,
+          settings: desired[d].settings
+        })
+        root.paneItems.push({ uid: desired[d].uid, item: obj })
+      } else {
+        entry.item.tabUid = desired[d].tabUid
+        entry.item.settings = desired[d].settings
+      }
+    }
+    root.layoutPanes()
   }
 
-  Component {
-    id: splitVerticalComponent
-    Column {
-      anchors.fill: parent
-      spacing: 1
-      Repeater {
-        model: root.activePanes
-        TerminalPane {
-          width: parent.width
-          height: parent.height / model.count
-          settings: modelData
-          themeColor: root.themeColor
-          themePalette: root.themePalette
-          workspaceVisible: root.enabled
-          onFindRequested: root.showFindBar()
-        }
+  function layoutPanes() {
+    var active = []
+    for (var i = 0; i < root.paneItems.length; ++i) {
+      var entry = root.paneItems[i]
+      var isActive = entry.item.tabUid === root.activeTabUid
+      entry.item.visible = isActive && root.workspaceVisible
+      entry.item.suspended = !isActive || !root.workspaceVisible || !root.visible
+      if (isActive) active.push(entry.item)
+    }
+
+    var n = active.length
+    var single = (n <= 1 || root.splitDirection === "none")
+    for (var j = 0; j < n; ++j) {
+      var p = active[j]
+      if (single) {
+        p.x = 0; p.y = 0; p.width = root.width; p.height = root.height
+      } else if (root.splitDirection === "horizontal") {
+        var w = (root.width - (n - 1)) / n
+        p.x = j * (w + 1); p.y = 0; p.width = w; p.height = root.height
+      } else {
+        var h = (root.height - (n - 1)) / n
+        p.x = 0; p.y = j * (h + 1); p.width = root.width; p.height = h
       }
+      p.showCloseButton = !single
+    }
+
+    if (root.focusedPane && !root.focusedPane.visible && active.length > 0) {
+      root.focusedPane = null
+      active[0].refocus()
     }
   }
 
-  Loader {
-    id: paneLoader
-    anchors.fill: parent
-    sourceComponent: (activePanes.length <= 1 || splitDirection === "none")
-      ? singlePaneComponent
-      : (splitDirection === "horizontal" ? splitHorizontalComponent : splitVerticalComponent)
-  }
+  onTabsChanged: Qt.callLater(root.syncPaneItems)
+  onActiveTabChanged: Qt.callLater(root.syncPaneItems)
+  onEnabledChanged: Qt.callLater(root.syncPaneItems)
+  onSplitDirectionChanged: Qt.callLater(root.layoutPanes)
+  onWorkspaceVisibleChanged: Qt.callLater(root.layoutPanes)
+  onWidthChanged: Qt.callLater(root.layoutPanes)
+  onHeightChanged: Qt.callLater(root.layoutPanes)
+  Component.onCompleted: root.syncPaneItems()
 
   // ------------------------------------------------------------------
   // Tab bar - shown when there is more than one tab.
@@ -186,10 +245,31 @@ Item {
             : "#2a2a3e"
           Text {
             anchors.centerIn: parent
-            text: model.title
+            text: modelData.title
             color: (model.index === root.activeTab) ? "#000000" : "#cccccc"
             font.pixelSize: 10
             elide: Text.ElideRight
+          }
+          Rectangle {
+            anchors.right: parent.right
+            anchors.rightMargin: 2
+            anchors.verticalCenter: parent.verticalCenter
+            width: 16
+            height: 16
+            color: "transparent"
+            Text {
+              anchors.centerIn: parent
+              text: "×"
+              color: (model.index === root.activeTab) ? "#000000" : "#cccccc"
+              font.pixelSize: 12
+            }
+            MouseArea {
+              anchors.fill: parent
+              onClicked: {
+                mouse.accepted = true
+                root.closeTabAt(model.index)
+              }
+            }
           }
           MouseArea {
             anchors.fill: parent
@@ -255,8 +335,7 @@ Item {
         Keys.onPressed: {
           if (event.key === Qt.Key_Escape) {
             event.accepted = true
-            root.findVisible = false
-            if (root.focusedPane) root.focusedPane.clearSearch()
+            root.hideFindBar()
           }
         }
       }
@@ -321,64 +400,80 @@ Item {
 
   // Create a new tab with a single pane using default settings.
   function newTab() {
-    var newId = root.tabs.length
     var newTabs = root.tabs.slice()
     newTabs.push({
-      id: newId,
-      title: "Terminal " + (newId + 1),
-      panes: [
-        { enabled: true, shell: root.shell, fontFamily: root.fontFamily, fontSize: root.fontSize,
-          lineHeight: root.lineHeight, padding: root.padding,
-          cursorStyle: root.cursorStyle, cursorBlink: root.cursorBlink }
-      ]
+      uid: root.nextUid++,
+      title: "Terminal " + (newTabs.length + 1),
+      panes: [ root.makePaneSettings() ]
     })
     root.tabs = newTabs
-    root.activeTab = root.tabs.length - 1
+    root.activeTab = newTabs.length - 1
     root.splitDirection = "none"
   }
 
   // Split the active tab's pane layout.
   function split(direction) {
-    var panes = root.tabs[root.activeTab].panes
-    if (panes.length === 0) return
-    if (direction === "horizontal" || direction === "vertical") {
-      var base = panes[0]
-      var newPanes = panes.slice()
-      newPanes.push({
-        enabled: true,
-        shell: base.shell, fontFamily: base.fontFamily, fontSize: base.fontSize,
-        lineHeight: base.lineHeight, padding: base.padding,
-        cursorStyle: base.cursorStyle, cursorBlink: base.cursorBlink
-      })
-      var newTabs = root.tabs.slice()
-      newTabs[root.activeTab] = {
-        id: newTabs[root.activeTab].id,
-        title: newTabs[root.activeTab].title,
-        panes: newPanes
-      }
-      root.tabs = newTabs
-    }
+    if (direction !== "horizontal" && direction !== "vertical") return
+    var tab = root.tabs[root.activeTab]
+    if (!tab || tab.panes.length === 0) return
+    var newTabs = root.tabs.slice()
+    var newPanes = tab.panes.slice()
+    newPanes.push(root.makePaneSettings())
+    newTabs[root.activeTab] = { uid: tab.uid, title: tab.title, panes: newPanes }
+    root.tabs = newTabs
     root.splitDirection = direction
   }
 
   // Close a pane from the active tab.
   function closePane(index) {
-    var panes = root.tabs[root.activeTab].panes
-    if (panes.length <= 1) return
-    panes.splice(index, 1)
-    if (panes.length === 1) root.splitDirection = "none"
+    var tab = root.tabs[root.activeTab]
+    if (!tab || tab.panes.length <= 1) return
+    var newTabs = root.tabs.slice()
+    var newPanes = tab.panes.slice()
+    newPanes.splice(index, 1)
+    newTabs[root.activeTab] = { uid: tab.uid, title: tab.title, panes: newPanes }
+    root.tabs = newTabs
+    if (newPanes.length === 1) root.splitDirection = "none"
+  }
+
+  function closePaneAtUid(uid) {
+    var tab = root.tabs[root.activeTab]
+    if (!tab) return
+    for (var i = 0; i < tab.panes.length; ++i) {
+      if (tab.panes[i].uid === uid) {
+        root.closePane(i)
+        return
+      }
+    }
+  }
+
+  // Close a specific tab (from its × button).
+  function closeTabAt(index) {
+    if (root.tabs.length <= 1) return
+    var newTabs = root.tabs.slice()
+    newTabs.splice(index, 1)
+    root.tabs = newTabs
+    if (root.activeTab > index) root.activeTab--
+    if (root.activeTab >= newTabs.length) root.activeTab = newTabs.length - 1
   }
 
   // Close the active tab.
-  function closeTab() {
-    if (root.tabs.length <= 1) return
-    root.tabs.splice(root.activeTab, 1)
-    if (root.activeTab >= root.tabs.length) root.activeTab = root.tabs.length - 1
-  }
+  function closeTab() { root.closeTabAt(root.activeTab) }
 
   // Show the find bar and focus the input.
   function showFindBar() {
     root.findVisible = true
     findInput.focus = true
+    findInput.selectAll()
+  }
+
+  // Hide the find bar, clear the search and return focus to the pane.
+  function hideFindBar() {
+    root.findVisible = false
+    if (root.focusedPane) {
+      root.focusedPane.clearSearch()
+      root.focusedPane.forceActiveFocus()
+      root.focusedPane.focusIn()
+    }
   }
 }

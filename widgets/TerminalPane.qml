@@ -11,12 +11,24 @@ Item {
   property color themeColor: "#ffffff"
   property var themePalette: []
   property bool workspaceVisible: true
+  // Hidden panes keep their PTY alive but stop rendering and accepting input.
+  property bool suspended: false
+  property real opacityVal: 1.0
+  property bool showCloseButton: false
 
-  signal focusRequested()
+  readonly property alias terminalItem: terminal
+
+  signal focusRequested(var pane)
   signal findRequested()
   signal newTabRequested()
+  signal splitRequested(string direction)
+  signal closeRequested()
 
-  readonly property bool enabled: settings.enabled === true
+  // Use the inherited QQuickItem opacity (TerminalItem no longer shadows it).
+  opacity: root.opacityVal
+
+  // Writable so the parent layout can disable PTYs when the widget is off.
+  property bool enabled: settings.enabled === true
   readonly property string shell: settings.shell ? String(settings.shell) : ""
   readonly property string fontFamily: settings.fontFamily ? String(settings.fontFamily) : "monospace"
   readonly property real fontSize: (typeof settings.fontSize === "number") ? settings.fontSize : 14
@@ -32,11 +44,16 @@ Item {
     return -1 // follow the terminal's DECSCUSR
   }
 
+  function refocus() {
+    if (!root.suspended && root.enabled) terminal.forceActiveFocus()
+  }
+
   TerminalItem {
     id: terminal
 
     anchors.fill: parent
-    enabled: root.enabled && root.workspaceVisible
+    enabled: root.enabled
+    suspended: root.suspended
     shell: root.shell
     fontFamily: root.fontFamily
     fontSize: root.fontSize
@@ -47,19 +64,27 @@ Item {
     cursorStyle: root.cursorStyle
     cursorBlink: root.cursorBlink
 
-    focus: root.enabled && root.workspaceVisible
+    focus: root.enabled && !root.suspended
 
-    Component.onCompleted: terminal.forceActiveFocus()
+    Component.onCompleted: root.refocus()
+    onSuspendedChanged: if (!root.suspended) root.refocus()
+
+    // Track focus wherever it comes from (click, forceActiveFocus, Tab, ...).
+    onFocusedChanged: {
+      if (terminal.focused) root.focusRequested(terminal)
+    }
 
     onFindRequested: root.findRequested()
     onNewTabRequested: root.newTabRequested()
+    onSplitRequested: root.splitRequested(direction)
+    onClosePaneRequested: root.closeRequested()
 
     // Key events are handled by TerminalItem::keyPressEvent/keyReleaseEvent in C++.
     MouseArea {
       id: mouse
       anchors.fill: parent
       hoverEnabled: true
-      enabled: root.enabled && root.workspaceVisible
+      enabled: root.enabled && !root.suspended
       acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
       property int mods: (mouse.modifiers & Qt.ShiftModifier ? 1 : 0)
         | (mouse.modifiers & Qt.ControlModifier ? 2 : 0)
@@ -74,7 +99,7 @@ Item {
       onWheel: terminal.mouseWheel(mouse.x, mouse.y, wheel.angleDeltaX, wheel.angleDeltaY)
       onClicked: {
         terminal.focusIn()
-        root.focusRequested()
+        root.focusRequested(terminal)
       }
     }
 
@@ -103,7 +128,7 @@ Item {
     // Shell exited: offer a one-click restart.
     Rectangle {
       anchors.centerIn: parent
-      visible: terminal.enabled && !terminal.processRunning && terminal.lastError.length === 0
+      visible: terminal.enabled && !terminal.processRunning && terminal.lastError.length === 0 && !root.suspended
       width: Math.min(parent.width - 40, 320)
       height: 96
       radius: 8
@@ -144,7 +169,7 @@ Item {
               anchors.fill: parent
               onClicked: {
                 terminal.restart()
-                root.focusRequested()
+                root.focusRequested(terminal)
               }
             }
           }
@@ -164,11 +189,97 @@ Item {
               anchors.fill: parent
               onClicked: {
                 terminal.reset()
-                root.focusRequested()
+                root.focusRequested(terminal)
               }
             }
           }
         }
+      }
+    }
+
+    // Scrollbar: drag the thumb or click the track to jump through scrollback.
+    Rectangle {
+      id: scrollbar
+      anchors.top: parent.top
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
+      width: 8
+      color: "#000000"
+      opacity: 0.35
+      visible: terminal.scrollMax > 0 && !root.suspended
+
+      function thumbHeight() {
+        return Math.max(16, height * terminal.rows / Math.max(1, terminal.rows + terminal.scrollMax))
+      }
+      function jumpTo(my) {
+        var usable = Math.max(1, height - thumbHeight())
+        var pos = (my - thumbHeight() / 2) / usable
+        pos = Math.max(0, Math.min(1, pos))
+        terminal.scrollToOffset(Math.round(pos * terminal.scrollMax))
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        onPressed: scrollbar.jumpTo(mouse.y)
+        onPositionChanged: if (pressed) scrollbar.jumpTo(mouse.y)
+      }
+
+      Rectangle {
+        x: 1
+        width: parent.width - 2
+        height: scrollbar.thumbHeight()
+        y: (parent.height - height) * (terminal.scrollMax > 0 ? terminal.scrollOffset / terminal.scrollMax : 0)
+        radius: 3
+        color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
+      }
+    }
+
+    // New-output indicator: shown when output arrives while scrolled up.
+    Rectangle {
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
+      anchors.rightMargin: 14
+      anchors.bottomMargin: 12
+      width: 110
+      height: 26
+      radius: 13
+      color: root.themePalette.length > 2 ? root.themePalette[2] : root.themeColor
+      opacity: 0.9
+      visible: terminal.newOutputPending && !root.suspended
+      Text {
+        anchors.centerIn: parent
+        text: "New output ↓"
+        color: root.themePalette.length > 0 ? root.themePalette[0] : "#1e1e2e"
+        font.family: root.fontFamily
+        font.pixelSize: Math.max(9, root.fontSize - 3)
+      }
+      MouseArea {
+        anchors.fill: parent
+        onClicked: terminal.scrollToBottom()
+      }
+    }
+
+    // Close affordance for split panes.
+    Rectangle {
+      anchors.top: parent.top
+      anchors.right: parent.right
+      anchors.topMargin: 2
+      anchors.rightMargin: 12
+      width: 18
+      height: 18
+      radius: 3
+      color: "#000000"
+      opacity: 0.7
+      visible: root.showCloseButton && !root.suspended
+      Text {
+        anchors.centerIn: parent
+        text: "×"
+        color: "#ffffff"
+        font.pixelSize: 14
+      }
+      MouseArea {
+        anchors.fill: parent
+        onClicked: root.closeRequested()
       }
     }
 

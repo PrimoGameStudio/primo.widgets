@@ -10,6 +10,9 @@
 #include <QDesktopServices>
 #include <QUrl>
 #include <QDateTime>
+#include <QProcess>
+
+#include <vector>
 
 #include <unistd.h>
 #include <stdlib.h>
@@ -23,8 +26,10 @@
 #include <cerrno>
 
 #include <ghostty/vt/search.h>
+#include <ghostty/vt/paste.h>
+#include <ghostty/vt/modes.h>
 
-int pty_open(int *master_fd, int *slave_fd, pid_t *pid, const char *shell) {
+int pty_open(int *master_fd, int *slave_fd, pid_t *pid, char *const argv[]) {
   int mfd = posix_openpt(O_RDWR | O_NOCTTY);
   if (mfd < 0) return -1;
   if (grantpt(mfd) != 0 || unlockpt(mfd) != 0) { close(mfd); return -1; }
@@ -47,7 +52,7 @@ int pty_open(int *master_fd, int *slave_fd, pid_t *pid, const char *shell) {
     if (*slave_fd > STDERR_FILENO) close(*slave_fd);
     // Set TERM so programs like `clear` can look up terminfo capabilities.
     setenv("TERM", "xterm-256color", 1);
-    execl(shell, shell, (char *)NULL);
+    execvp(argv[0], argv);
     _exit(127);
   }
 
@@ -66,7 +71,6 @@ TerminalItem::TerminalItem(QQuickItem *parent)
   , m_fontSize(12.0)
   , m_foreground(QColor("#cdd6f4"))
   , m_background(QColor("#1e1e2e"))
-  , m_opacity(1.0)
   , m_enabled(false)
   , m_focused(false)
   , m_processRunning(false)
@@ -123,6 +127,9 @@ TerminalItem::TerminalItem(QQuickItem *parent)
     if (m_enabled) start();
     else stop();
   });
+
+  // Populate m_styleFonts before the first paint.
+  updateCellGeometry();
 }
 
 TerminalItem::~TerminalItem() {
@@ -153,6 +160,7 @@ void TerminalItem::setFontFamily(const QString &family) {
   if (m_fontFamily == family) return;
   m_fontFamily = family;
   m_font = terminalFont();
+  m_forceFullRedraw = true;
   updateCellGeometry();
   themeChanged();
   update();
@@ -162,6 +170,7 @@ void TerminalItem::setFontSize(qreal size) {
   if (qFuzzyCompare(m_fontSize, size)) return;
   m_fontSize = size;
   m_font = terminalFont();
+  m_forceFullRedraw = true;
   updateCellGeometry();
   themeChanged();
   update();
@@ -177,9 +186,8 @@ void TerminalItem::setCursorStyle(int style) {
 void TerminalItem::setCursorBlink(bool blink) {
   if (m_cursorBlink == blink) return;
   m_cursorBlink = blink;
-  m_cursorTimer.stop();
   m_cursorPhase = true;
-  if (blink && m_running && m_enabled) m_cursorTimer.start();
+  updateCursorTimer();
   themeChanged();
   update();
 }
@@ -187,6 +195,7 @@ void TerminalItem::setCursorBlink(bool blink) {
 void TerminalItem::setLineHeight(qreal height) {
   if (qFuzzyCompare(m_lineHeight, height)) return;
   m_lineHeight = qBound(0.8, height, 3.0);
+  m_forceFullRedraw = true;
   updateCellGeometry();
   themeChanged();
   update();
@@ -196,6 +205,7 @@ void TerminalItem::setPadding(int padding) {
   padding = qBound(0, padding, 64);
   if (m_padding == padding) return;
   m_padding = padding;
+  m_forceFullRedraw = true;
   updateCellGeometry();
   updateMouseEncoderSize();
   themeChanged();
@@ -205,11 +215,18 @@ void TerminalItem::setPadding(int padding) {
 void TerminalItem::scrollViewport(int deltaRows) {
   if (!m_terminal) return;
   const qreal maxOff = scrollOffsetMax();
+  const int oldOffset = m_scrollOffset;
   m_scrollOffset = (int)qBound<qreal>(0.0, (qreal)m_scrollOffset - deltaRows, maxOff);
-  GhosttyTerminalScrollViewport behavior = {};
-  behavior.tag = GHOSTTY_SCROLL_VIEWPORT_DELTA;
-  behavior.value.delta = (intptr_t)deltaRows;
-  ghostty_terminal_scroll_viewport(m_terminal, behavior);
+  // Clamp the ghostty delta to the offset we actually moved, so repeated
+  // scrolling past the ends cannot desynchronize the two positions.
+  const int effectiveDelta = oldOffset - m_scrollOffset;
+  if (effectiveDelta != 0) {
+    std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
+    GhosttyTerminalScrollViewport behavior = {};
+    behavior.tag = GHOSTTY_SCROLL_VIEWPORT_DELTA;
+    behavior.value.delta = (intptr_t)effectiveDelta;
+    ghostty_terminal_scroll_viewport(m_terminal, behavior);
+  }
   scrollOffsetChanged();
   scrollMaxChanged();
   if (m_scrollOffset == 0) clearNewOutput();
@@ -218,16 +235,35 @@ void TerminalItem::scrollViewport(int deltaRows) {
 void TerminalItem::scrollToBottom() {
   if (!m_terminal) return;
   m_scrollOffset = 0;
-  GhosttyTerminalScrollViewport behavior = {};
-  behavior.tag = GHOSTTY_SCROLL_VIEWPORT_BOTTOM;
-  ghostty_terminal_scroll_viewport(m_terminal, behavior);
+  {
+    std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
+    GhosttyTerminalScrollViewport behavior = {};
+    behavior.tag = GHOSTTY_SCROLL_VIEWPORT_BOTTOM;
+    ghostty_terminal_scroll_viewport(m_terminal, behavior);
+  }
   scrollOffsetChanged();
   scrollMaxChanged();
   clearNewOutput();
 }
 
+void TerminalItem::scrollToOffset(int offset) {
+  if (!m_terminal) return;
+  const int target = qBound(0, offset, scrollMax());
+  if (target == m_scrollOffset) return;
+  std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
+  GhosttyTerminalScrollViewport behavior = {};
+  behavior.tag = GHOSTTY_SCROLL_VIEWPORT_ROW;
+  behavior.value.row = (size_t)target;
+  ghostty_terminal_scroll_viewport(m_terminal, behavior);
+  m_scrollOffset = target;
+  scrollOffsetChanged();
+  scrollMaxChanged();
+  if (target == 0) clearNewOutput();
+}
+
 qreal TerminalItem::scrollOffsetMax() const {
   if (!m_terminal) return 0;
+  std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
   GhosttyTerminalScrollbar sb = {};
   if (ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &sb) != GHOSTTY_SUCCESS)
     return 0;
@@ -254,6 +290,7 @@ void TerminalItem::clearNewOutput() {
 }
 
 void TerminalItem::bellFlash() {
+  if (m_suspended) return;
   m_bellFlash = true;
   m_bellTimer.start();
   update();
@@ -261,6 +298,7 @@ void TerminalItem::bellFlash() {
 
 void TerminalItem::reset() {
   if (!m_terminal) return;
+  m_forceFullRedraw = true;
   ghostty_terminal_reset(m_terminal);
   m_scrollOffset = 0;
   m_newOutputPending = false;
@@ -277,7 +315,7 @@ void TerminalItem::setSearchNeedle(const QString &needle) {
 
   m_searchNeedle = needle;
 
-  std::lock_guard<std::mutex> lock(m_terminalMutex);
+  std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
   QByteArray needleUtf8 = needle.toUtf8();
   GhosttyString gstr = {reinterpret_cast<const uint8_t *>(needleUtf8.constData()),
                         static_cast<size_t>(needleUtf8.size())};
@@ -294,7 +332,7 @@ void TerminalItem::setSearchNeedle(const QString &needle) {
 
 void TerminalItem::searchNext() {
   if (!m_terminal || !m_search || m_searchNeedle.isEmpty()) return;
-  std::lock_guard<std::mutex> lock(m_terminalMutex);
+  std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
   ghostty_search_set(m_search, GHOSTTY_SEARCH_OPT_SELECT_NEXT, nullptr);
   driveSearch();
   updateSearchFromState();
@@ -302,7 +340,7 @@ void TerminalItem::searchNext() {
 
 void TerminalItem::searchPrev() {
   if (!m_terminal || !m_search || m_searchNeedle.isEmpty()) return;
-  std::lock_guard<std::mutex> lock(m_terminalMutex);
+  std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
   ghostty_search_set(m_search, GHOSTTY_SEARCH_OPT_SELECT_PREV, nullptr);
   driveSearch();
   updateSearchFromState();
@@ -315,7 +353,7 @@ void TerminalItem::clearSearch() {
   m_searchActive = false;
   m_searchTotalMatches = 0;
   m_searchSelectedIndex = 0;
-  std::lock_guard<std::mutex> lock(m_terminalMutex);
+  std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
   GhosttyString empty = {nullptr, 0};
   ghostty_search_set(m_search, GHOSTTY_SEARCH_OPT_NEEDLE, &empty);
   updateSearchFromState();
@@ -327,7 +365,7 @@ void TerminalItem::driveSearch() {
   GhosttySearchStatus status = GHOSTTY_SEARCH_STATUS_FEED_REQUIRED;
   // Feed first so the search sees the latest terminal state, then tick until
   // caught up or blocked on more feed. Each tick is bounded work.
-  std::lock_guard<std::mutex> lock(m_terminalMutex);
+  std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
   ghostty_search_feed(m_search);
   for (int i = 0; i < 8 && status == GHOSTTY_SEARCH_STATUS_FEED_REQUIRED; ++i) {
     ghostty_search_tick(m_search, &status);
@@ -397,6 +435,7 @@ void TerminalItem::onCursorBlink() {
 void TerminalItem::setForeground(const QColor &color) {
   if (m_foreground == color) return;
   m_foreground = color;
+  m_forceFullRedraw = true;
   themeChanged();
   update();
 }
@@ -404,14 +443,8 @@ void TerminalItem::setForeground(const QColor &color) {
 void TerminalItem::setBackground(const QColor &color) {
   if (m_background == color) return;
   m_background = color;
+  m_forceFullRedraw = true;
   themeChanged();
-  update();
-}
-
-void TerminalItem::setOpacity(qreal opacity) {
-  if (qFuzzyCompare(m_opacity, opacity)) return;
-  m_opacity = opacity;
-  opacityChanged();
   update();
 }
 
@@ -419,6 +452,32 @@ void TerminalItem::setEnabled(bool enabled) {
   if (m_enabled == enabled) return;
   m_enabled = enabled;
   enabledChanged();
+  updateCursorTimer();
+}
+
+void TerminalItem::setSuspended(bool suspended) {
+  if (m_suspended == suspended) return;
+  m_suspended = suspended;
+  if (suspended) {
+    m_cursorTimer.stop();
+    m_bellTimer.stop();
+    m_searchFeedTimer.stop();
+    m_bellFlash = false;
+  } else {
+    // The PTY kept draining into the emulator while hidden; rebuild the whole
+    // cached frame now that we can paint again.
+    m_forceFullRedraw = true;
+  }
+  updateCursorTimer();
+  suspendedChanged();
+  update();
+}
+
+void TerminalItem::updateCursorTimer() {
+  if (m_cursorBlink && m_running && m_enabled && !m_suspended && m_focused)
+    m_cursorTimer.start();
+  else
+    m_cursorTimer.stop();
 }
 
 void TerminalItem::start() {
@@ -452,12 +511,31 @@ void TerminalItem::start() {
   ghostty_check(r, "ghostty_search_new");
   clearSearch();
 
+  // start() can run again after stop()/restart(): release the old encoders
+  // before allocating replacements instead of leaking them.
+  if (m_renderState) ghostty_render_state_free(m_renderState);
+  if (m_keyEncoder) ghostty_key_encoder_free(m_keyEncoder);
+  if (m_mouseEncoder) ghostty_mouse_encoder_free(m_mouseEncoder);
+  m_renderState = nullptr;
+  m_keyEncoder = nullptr;
+  m_mouseEncoder = nullptr;
   ghostty_check(ghostty_render_state_new(nullptr, &m_renderState), "ghostty_render_state_new");
   ghostty_check(ghostty_key_encoder_new(nullptr, &m_keyEncoder), "ghostty_key_encoder_new");
   ghostty_check(ghostty_mouse_encoder_new(nullptr, &m_mouseEncoder), "ghostty_mouse_encoder_new");
 
+  // `shell` is a command line, not just a path ("bash -l" is valid).
+  const QStringList shellArgs = QProcess::splitCommand(m_shell);
+  if (shellArgs.isEmpty()) { setError("no shell configured"); return; }
+  std::vector<QByteArray> shellArgBytes;
+  shellArgBytes.reserve(shellArgs.size());
+  for (const QString &arg : shellArgs) shellArgBytes.push_back(arg.toLocal8Bit());
+  std::vector<char *> argv;
+  argv.reserve(shellArgBytes.size() + 1);
+  for (QByteArray &arg : shellArgBytes) argv.push_back(arg.data());
+  argv.push_back(nullptr);
+
   int slave_fd = -1;
-  if (pty_open(&m_ptyMasterFd, &slave_fd, &m_ptyPid, m_shell.toLocal8Bit().constData()) != 0) {
+  if (pty_open(&m_ptyMasterFd, &slave_fd, &m_ptyPid, argv.data()) != 0) {
     setError(QString("failed to open PTY: %1").arg(strerror(errno)));
     return;
   }
@@ -485,7 +563,8 @@ void TerminalItem::start() {
   exitCodeChanged();
   setProcessRunning(true);
   installTerminalCallbacks();
-  if (m_cursorBlink) m_cursorTimer.start();
+  m_forceFullRedraw = true;
+  updateCursorTimer();
 
   m_running = true;
   m_readerThread = std::thread(&TerminalItem::ptyReaderLoop, this);
@@ -496,7 +575,11 @@ void TerminalItem::stop() {
   m_bellTimer.stop();
   m_searchFeedTimer.stop();
   m_bellFlash = false;
-  if (!m_running) return;
+  // The reader thread clears m_running when the shell exits on its own, but
+  // the thread is still joinable and the child may still need reaping. Never
+  // return early here: a joinable std::thread destructor calls terminate().
+  if (!m_running && m_ptyMasterFd < 0 && m_ptyPid <= 0 && !m_readerThread.joinable())
+    return;
   m_running = false;
 
   // Wake up / stop the reader thread: close the master fd so the shell on the
@@ -596,15 +679,21 @@ void TerminalItem::ptyReaderLoop() {
     ssize_t n = read(fd, buf, sizeof(buf));
     if (n > 0) {
       {
-        std::lock_guard<std::mutex> lock(m_terminalMutex);
+        std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
         ghostty_terminal_vt_write(m_terminal, (const uint8_t *)buf, (size_t)n);
       }
       // New output while scrolled up means there's unread history.
       markNewOutput();
-      // The GUI paint thread owns render-state updates and row iteration;
-      // asking it to repaint here is enough (no cross-thread render-state
-      // access, which would race with paint).
-      QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
+      // The GUI paint thread owns render-state updates, row iteration and the
+      // search object; coalesce bursts of PTY output into one queued repaint
+      // and re-drive any active search from there.
+      if (!m_updatePending.exchange(true)) {
+        QMetaObject::invokeMethod(this, [this]() {
+          m_updatePending = false;
+          update();
+          if (!m_suspended) m_searchFeedTimer.start();
+        }, Qt::QueuedConnection);
+      }
     } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
       // End of stream or a fatal read error: the shell has exited.
       // Reap it (if not already reaped by stop()) and record the exit status.
@@ -657,7 +746,7 @@ void TerminalItem::resizeTerminal(int cols, int rows) {
   m_rows = rows;
 
   if (m_terminal) {
-    std::lock_guard<std::mutex> lock(m_terminalMutex);
+    std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
     ghostty_terminal_resize(m_terminal, m_cols, m_rows, 0, 0);
     ghostty_render_state_update(m_renderState, m_terminal);
   }
@@ -676,6 +765,14 @@ void TerminalItem::resizeTerminal(int cols, int rows) {
 
 void TerminalItem::updateCellGeometry() {
   m_font = terminalFont();
+  // Rebuild the four style variants once per geometry/font change instead of
+  // allocating a QFont for every cell during paint.
+  for (int i = 0; i < 4; ++i) {
+    QFont f = m_font;
+    f.setBold((i & 1) != 0);
+    f.setItalic((i & 2) != 0);
+    m_styleFonts[i] = f;
+  }
   QFontMetricsF fm(m_font);
   m_cellWidth = qMax(4.0, fm.horizontalAdvance(QLatin1Char('M')));
   m_cellHeight = qMax(8.0, fm.lineSpacing() * m_lineHeight);
@@ -713,6 +810,21 @@ void TerminalItem::setProcessRunning(bool running) {
   if (m_processRunning == running) return;
   m_processRunning = running;
   processRunningChanged();
+  update();
+}
+
+void TerminalItem::clearScreenLocal() {
+  if (!m_terminal || !m_renderState) return;
+  scrollToBottom();
+  // Write the clear sequence into the emulator, not into the PTY: the shell
+  // or full-screen app should never see these bytes as input.
+  const char clearSeq[] = "\033[H\033[2J";
+  {
+    std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
+    ghostty_terminal_vt_write(m_terminal, (const uint8_t *)clearSeq, sizeof(clearSeq) - 1);
+    ghostty_render_state_update(m_renderState, m_terminal);
+  }
+  m_forceFullRedraw = true;
   update();
 }
 
@@ -761,17 +873,20 @@ void TerminalItem::paint(QPainter *painter) {
   }
 
   painter->fillRect(rect, m_background);
+  // A workspace-hidden pane keeps its shell alive but does not draw.
+  if (m_suspended) return;
   if (m_cols <= 0 || m_rows <= 0 || m_cellWidth <= 0 || m_cellHeight <= 0) return;
 
   // Only the GUI thread updates/iterates the render state, so the snapshot is
   // stable while we draw this frame.
   {
-    std::lock_guard<std::mutex> lock(m_terminalMutex);
+    std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
     ghostty_render_state_update(m_renderState, m_terminal);
   }
 
   const QSize size = rect.size().toSize();
-  bool fullRedraw = (m_frame.size() != size);
+  bool fullRedraw = (m_frame.size() != size) || m_forceFullRedraw;
+  m_forceFullRedraw = false;
   if (fullRedraw) {
     m_frame = QImage(size, QImage::Format_ARGB32_Premultiplied);
     m_frame.fill(m_background);
@@ -879,10 +994,7 @@ void TerminalItem::paint(QPainter *painter) {
 
       if (hasBg || selected || style.inverse || style.bold) fp.fillRect(cellRect, cellBg);
 
-      QFont font = terminalFont();
-      font.setBold(style.bold);
-      font.setItalic(style.italic);
-      fp.setFont(font);
+      fp.setFont(m_styleFonts[(style.bold ? 1 : 0) | (style.italic ? 2 : 0)]);
 
       if (!style.invisible) {
         fp.setPen(cellFg);
@@ -985,7 +1097,8 @@ void TerminalItem::paint(QPainter *painter) {
   if (cursorVisible && cursorHasPosition && m_processRunning) {
     bool blink = false;
     ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_BLINKING, &blink);
-    if (!(m_cursorBlink && blink && !m_cursorPhase)) {
+    // An unfocused pane still shows a steady cursor; blinking is focus-only.
+    if (!(m_cursorBlink && m_focused && blink && !m_cursorPhase)) {
       uint16_t cx = 0, cy = 0;
       ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_X, &cx);
       ghostty_render_state_get(m_renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_Y, &cy);
@@ -1044,11 +1157,13 @@ bool TerminalItem::event(QEvent *event) {
   if (event->type() == QEvent::FocusIn) {
     m_focused = true;
     focusedChanged();
+    updateCursorTimer();
     encodeFocus(true);
     return true;
   } else if (event->type() == QEvent::FocusOut) {
     m_focused = false;
     focusedChanged();
+    updateCursorTimer();
     encodeFocus(false);
     return true;
   }
@@ -1087,62 +1202,83 @@ static QString printableKeyText(int key, const QString &text) {
 }
 
 void TerminalItem::keyPressEvent(QKeyEvent *event) {
+  if (m_suspended) return;
   const int mods = qtModsToBits(event->modifiers());
+  const bool ctrl = (mods & 2) != 0;
+  const bool shift = (mods & 1) != 0;
+  const int key = event->key();
+
   // Terminal-style clipboard shortcuts, handled before VT encoding.
-  if ((mods & 2) && (mods & 1)) {
-    if (event->key() == Qt::Key_V) {
+  if (ctrl && shift) {
+    if (key == Qt::Key_V) {
       if (QClipboard *clipboard = QGuiApplication::clipboard())
         pasteText(clipboard->text(QClipboard::Clipboard));
+      event->accept();
       return;
     }
-    if (event->key() == Qt::Key_C) {
+    if (key == Qt::Key_C) {
       copySelection();
+      event->accept();
+      return;
+    }
+    if (key == Qt::Key_N) {
+      Q_EMIT newTabRequested();
+      event->accept();
+      return;
+    }
+    if (key == Qt::Key_D || key == Qt::Key_E) {
+      Q_EMIT splitRequested(key == Qt::Key_D ? QStringLiteral("horizontal")
+                                             : QStringLiteral("vertical"));
+      event->accept();
+      return;
+    }
+    if (key == Qt::Key_W) {
+      Q_EMIT closePaneRequested();
+      event->accept();
       return;
     }
   }
 
   // Scrollback: Shift+PageUp/PageDown move the viewport without touching the PTY.
-  if ((mods & 1) && m_rows > 0) {
-    if (event->key() == Qt::Key_PageUp) {
+  if (shift && m_rows > 0) {
+    if (key == Qt::Key_PageUp) {
       scrollViewport(-m_rows);
+      event->accept();
       return;
     }
-    if (event->key() == Qt::Key_PageDown) {
+    if (key == Qt::Key_PageDown) {
       scrollViewport(m_rows);
+      event->accept();
       return;
     }
   }
 
   // Ctrl+F opens the find bar instead of being sent to the PTY.
-  if ((mods & 2) && event->key() == Qt::Key_F) {
+  if (ctrl && key == Qt::Key_F) {
     Q_EMIT findRequested();
+    event->accept();
     return;
   }
 
-  // Ctrl+L clears the screen.
-  if ((mods & 2) && event->key() == Qt::Key_L) {
-    scrollToBottom();
-    const char clearSeq[] = "\033[2J\033[H"; // Erase display + cursor home
-    ptyWrite(clearSeq, sizeof(clearSeq) - 1);
+  // Ctrl+L clears the emulator's screen locally; sending the sequence to the
+  // PTY would inject it as input into whatever program is running.
+  if (ctrl && key == Qt::Key_L) {
+    clearScreenLocal();
+    event->accept();
     return;
   }
 
-  // Ctrl+Shift+N requests a new tab/pane.
-  if ((mods & 2) && (mods & 1) && event->key() == Qt::Key_N) {
-    Q_EMIT newTabRequested();
-    return;
-  }
-
-  encodeKey(event->key(), printableKeyText(event->key(), event->text()), mods, true);
+  encodeKey(key, printableKeyText(key, event->text()), mods, true);
 }
 
 void TerminalItem::keyReleaseEvent(QKeyEvent *event) {
+  if (m_suspended) return;
   encodeKey(event->key(), printableKeyText(event->key(), event->text()),
             qtModsToBits(event->modifiers()), false);
 }
 
 void TerminalItem::encodeKey(int key, const QString &text, int mods, bool pressed) {
-  if (!m_terminal || !m_keyEncoder || !m_running) return;
+  if (!m_terminal || !m_keyEncoder || !m_running || m_suspended) return;
 
   // Any keypress returns the viewport to the bottom (leaves scrollback) and
   // clears any active text selection.
@@ -1157,7 +1293,7 @@ void TerminalItem::encodeKey(int key, const QString &text, int mods, bool presse
   }
 
   {
-    std::lock_guard<std::mutex> lock(m_terminalMutex);
+    std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
     ghostty_key_encoder_setopt_from_terminal(m_keyEncoder, m_terminal);
   }
 
@@ -1259,7 +1395,7 @@ bool TerminalItem::linkUriAt(qreal x, qreal y, QString *uri) const {
   uint32_t row = 0;
   if (!cellAt(x, y, &col, &row)) return false;
 
-  std::lock_guard<std::mutex> lock(m_terminalMutex);
+  std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
   const GhosttyPoint point = viewportPoint(col, row);
   GhosttyGridRef ref = {};
   if (ghostty_terminal_grid_ref(m_terminal, point, &ref) != GHOSTTY_SUCCESS)
@@ -1380,7 +1516,7 @@ void TerminalItem::copySelection() {
 void TerminalItem::encodeMouse(int action, int button, qreal x, qreal y, int mods) {
   if (!m_terminal || !m_mouseEncoder || !m_running) return;
   {
-    std::lock_guard<std::mutex> lock(m_terminalMutex);
+    std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
     ghostty_mouse_encoder_setopt_from_terminal(m_mouseEncoder, m_terminal);
     GhosttyMouseTrackingMode tracking = GHOSTTY_MOUSE_TRACKING_NONE;
     ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &tracking);
@@ -1414,6 +1550,7 @@ void TerminalItem::encodeMouse(int action, int button, qreal x, qreal y, int mod
 }
 
 void TerminalItem::mousePress(qreal x, qreal y, int button, int mods) {
+  if (m_suspended) return;
   setFocus(true);
   if (!m_running) return;
 
@@ -1442,7 +1579,7 @@ void TerminalItem::mousePress(qreal x, qreal y, int button, int mods) {
 }
 
 void TerminalItem::mouseRelease(qreal x, qreal y, int button, int mods) {
-  if (!m_running) return;
+  if (!m_running || m_suspended) return;
   if (button == Qt::LeftButton) {
     // Ctrl+click opens a hyperlink under the cursor instead of copying.
     if (mods & 2) {
@@ -1460,7 +1597,7 @@ void TerminalItem::mouseRelease(qreal x, qreal y, int button, int mods) {
 }
 
 void TerminalItem::mouseMove(qreal x, qreal y, int buttons, int mods) {
-  if (!m_running) return;
+  if (!m_running || m_suspended) return;
   if (m_selecting) dragSelection(x, y);
   int button = GHOSTTY_MOUSE_BUTTON_LEFT;
   if (buttons & Qt::RightButton) button = GHOSTTY_MOUSE_BUTTON_RIGHT;
@@ -1470,7 +1607,7 @@ void TerminalItem::mouseMove(qreal x, qreal y, int buttons, int mods) {
 
 void TerminalItem::mouseWheel(qreal x, qreal y, qreal deltaX, qreal deltaY) {
   Q_UNUSED(deltaX);
-  if (!m_running) return;
+  if (!m_running || m_suspended) return;
   if (deltaY == 0) return;
   int mods = qtModsToBits(QGuiApplication::keyboardModifiers());
 
@@ -1478,7 +1615,7 @@ void TerminalItem::mouseWheel(qreal x, qreal y, qreal deltaX, qreal deltaY) {
   // has, wheel events belong to the app; otherwise they scroll our scrollback.
   bool appHasTracking = false;
   {
-    std::lock_guard<std::mutex> lock(m_terminalMutex);
+    std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
     GhosttyMouseTrackingMode tracking = GHOSTTY_MOUSE_TRACKING_NONE;
     ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &tracking);
     appHasTracking = tracking != GHOSTTY_MOUSE_TRACKING_NONE;
@@ -1505,9 +1642,35 @@ void TerminalItem::mouseWheel(qreal x, qreal y, qreal deltaX, qreal deltaY) {
 }
 
 void TerminalItem::pasteText(const QString &text) {
-  if (!m_running) return;
-  QByteArray bracketed = "\x1b[200~" + text.toUtf8() + "\x1b[201~";
-  ptyWrite(bracketed.constData(), bracketed.size());
+  if (!m_running || m_suspended) return;
+  QByteArray data = text.toUtf8();
+  if (data.isEmpty()) return;
+
+  // Only wrap in bracketed-paste sequences when the running app enabled mode
+  // 2004. ghostty_paste_encode also strips unsafe control bytes for us.
+  bool bracketed = false;
+  {
+    std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
+    GhosttyTerminalModeConfig cfg = {};
+    cfg.mode = GHOSTTY_MODE_BRACKETED_PASTE;
+    if (m_terminal &&
+        ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_MODE, &cfg) == GHOSTTY_SUCCESS)
+      bracketed = cfg.value;
+  }
+
+  size_t needed = 0;
+  GhosttyResult r = ghostty_paste_encode(data.data(), (size_t)data.size(), bracketed,
+                                         nullptr, 0, &needed);
+  if (r == GHOSTTY_OUT_OF_SPACE && needed > 0) {
+    QByteArray encoded;
+    encoded.resize((int)needed);
+    r = ghostty_paste_encode(data.data(), (size_t)data.size(), bracketed,
+                             encoded.data(), (size_t)encoded.size(), &needed);
+    if (r == GHOSTTY_SUCCESS) {
+      encoded.resize((int)needed);
+      ptyWrite(encoded.constData(), (size_t)encoded.size());
+    }
+  }
 }
 
 void TerminalItem::restart() {
@@ -1517,8 +1680,10 @@ void TerminalItem::restart() {
 }
 
 void TerminalItem::focusIn() {
+  if (m_suspended) return;
   m_focused = true;
   focusedChanged();
+  updateCursorTimer();
   setFocus(true);
   encodeFocus(true);
 }
@@ -1526,5 +1691,6 @@ void TerminalItem::focusIn() {
 void TerminalItem::focusOut() {
   m_focused = false;
   focusedChanged();
+  updateCursorTimer();
   encodeFocus(false);
 }
