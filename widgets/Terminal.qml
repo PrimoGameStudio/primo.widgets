@@ -104,6 +104,10 @@ Item {
       property int paneUid: -1
       property int tabUid: -1
 
+      // Dynamically created panes are appended after the declarative tab bar
+      // and find bar; keep them explicitly below those overlays.
+      z: 0
+
       enabled: root.enabled && settings.enabled === true
       suspended: tabUid !== root.activeTabUid || !root.workspaceVisible || !root.visible
       opacityVal: root.opacityVal
@@ -190,16 +194,19 @@ Item {
 
     var n = active.length
     var single = (n <= 1 || root.splitDirection === "none")
+    // The tab bar overlays the top 24px; keep terminal content below it.
+    var top = root.tabs.length > 1 ? 24 : 0
+    var availH = Math.max(1, root.height - top)
     for (var j = 0; j < n; ++j) {
       var p = active[j]
       if (single) {
-        p.x = 0; p.y = 0; p.width = root.width; p.height = root.height
+        p.x = 0; p.y = top; p.width = root.width; p.height = availH
       } else if (root.splitDirection === "horizontal") {
         var w = (root.width - (n - 1)) / n
-        p.x = j * (w + 1); p.y = 0; p.width = w; p.height = root.height
+        p.x = j * (w + 1); p.y = top; p.width = w; p.height = availH
       } else {
-        var h = (root.height - (n - 1)) / n
-        p.x = 0; p.y = j * (h + 1); p.width = root.width; p.height = h
+        var h = (availH - (n - 1)) / n
+        p.x = 0; p.y = top + j * (h + 1); p.width = root.width; p.height = h
       }
       p.showCloseButton = !single
     }
@@ -224,6 +231,7 @@ Item {
   // ------------------------------------------------------------------
   Rectangle {
     id: tabBar
+    z: 1
     anchors.top: parent.top
     anchors.left: parent.left
     anchors.right: parent.right
@@ -253,6 +261,9 @@ Item {
             elide: Text.ElideRight
           }
           Rectangle {
+            // Above the full-tab MouseArea declared below it, so the × gets
+            // the click instead of merely selecting the tab.
+            z: 1
             anchors.right: parent.right
             anchors.rightMargin: 2
             anchors.verticalCenter: parent.verticalCenter
@@ -267,10 +278,8 @@ Item {
             }
             MouseArea {
               anchors.fill: parent
-              onClicked: {
-                mouse.accepted = true
-                root.closeTabAt(model.index)
-              }
+              onPressed: mouse.accepted = true
+              onClicked: root.closeTabAt(model.index)
             }
           }
           MouseArea {
@@ -304,6 +313,7 @@ Item {
   // ------------------------------------------------------------------
   Rectangle {
     id: findBar
+    z: 2
     anchors.horizontalCenter: parent.horizontalCenter
     anchors.top: parent.top
     anchors.topMargin: 10
