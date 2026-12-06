@@ -14,6 +14,7 @@ Item {
   // Hidden panes keep their PTY alive but stop rendering and accepting input.
   property bool suspended: false
   property real opacityVal: 1.0
+  property bool exitClearsScreen: true
   property bool showCloseButton: false
 
   readonly property alias terminalItem: terminal
@@ -63,6 +64,7 @@ Item {
     padding: root.padding
     cursorStyle: root.cursorStyle
     cursorBlink: root.cursorBlink
+    exitClearsScreen: root.exitClearsScreen
 
     focus: root.enabled && !root.suspended
 

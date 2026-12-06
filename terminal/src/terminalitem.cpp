@@ -10,7 +10,7 @@
 #include <QDesktopServices>
 #include <QUrl>
 #include <QDateTime>
-#include <QProcess>
+#include <QSet>
 
 #include <vector>
 
@@ -28,6 +28,52 @@
 #include <ghostty/vt/search.h>
 #include <ghostty/vt/paste.h>
 #include <ghostty/vt/modes.h>
+
+// QProcess::splitCommand does not handle single quotes, which are common in
+// shell command lines ("bash -c '...'"). Split on whitespace with both quote
+// styles and backslash escapes instead.
+static QStringList shellCommandArgs(const QString &command) {
+  QStringList args;
+  QString current;
+  bool haveCurrent = false;
+  QChar quote;
+  bool escaped = false;
+  for (QChar c : command) {
+    if (escaped) {
+      current += c;
+      escaped = false;
+      haveCurrent = true;
+      continue;
+    }
+    if (c == QLatin1Char('\\') && quote != QLatin1Char('\'')) {
+      escaped = true;
+      continue;
+    }
+    if (!quote.isNull()) {
+      if (c == quote) quote = QChar();
+      else current += c;
+      haveCurrent = true;
+      continue;
+    }
+    if (c == QLatin1Char('\'') || c == QLatin1Char('"')) {
+      quote = c;
+      haveCurrent = true;
+      continue;
+    }
+    if (c.isSpace()) {
+      if (haveCurrent) {
+        args << current;
+        current.clear();
+        haveCurrent = false;
+      }
+      continue;
+    }
+    current += c;
+    haveCurrent = true;
+  }
+  if (haveCurrent) args << current;
+  return args;
+}
 
 int pty_open(int *master_fd, int *slave_fd, pid_t *pid, char *const argv[]) {
   int mfd = posix_openpt(O_RDWR | O_NOCTTY);
@@ -192,6 +238,57 @@ void TerminalItem::setCursorBlink(bool blink) {
   update();
 }
 
+void TerminalItem::setExitClearsScreen(bool enabled) {
+  if (m_exitClearsScreen == enabled) return;
+  m_exitClearsScreen = enabled;
+  clearTypedLine();
+  exitClearsScreenChanged();
+}
+
+void TerminalItem::clearTypedLine() { m_typedLine.clear(); }
+
+bool TerminalItem::terminalInAlternateScreen() const {
+  if (!m_terminal) return false;
+  std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
+  GhosttyTerminalModeConfig cfg = {};
+  cfg.mode = GHOSTTY_MODE_ALT_SCREEN;
+  return ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_MODE, &cfg) == GHOSTTY_SUCCESS
+      && cfg.value;
+}
+
+void TerminalItem::trackTypedLine(int key, const QString &text, int mods) {
+  // Shift is allowed (so "Exit" is tracked and simply won't match), but any
+  // other modifier means this is a command/shortcut, not command-line text.
+  if (mods & ~1) {
+    clearTypedLine();
+    return;
+  }
+  if (key == Qt::Key_Backspace) {
+    if (!m_typedLine.isEmpty()) m_typedLine.chop(1);
+    return;
+  }
+  if (key == Qt::Key_Return || key == Qt::Key_Enter) return; // decided by encodeKey
+
+  static const QSet<int> lineBreakingKeys = {
+    Qt::Key_Escape, Qt::Key_Tab, Qt::Key_Backtab, Qt::Key_Delete,
+    Qt::Key_Left, Qt::Key_Right, Qt::Key_Up, Qt::Key_Down,
+    Qt::Key_Home, Qt::Key_End, Qt::Key_PageUp, Qt::Key_PageDown,
+    Qt::Key_Insert, Qt::Key_Pause, Qt::Key_Print
+  };
+  if (lineBreakingKeys.contains(key) || (key >= Qt::Key_F1 && key <= Qt::Key_F35)) {
+    clearTypedLine();
+    return;
+  }
+
+  const QByteArray utf8 = text.toUtf8();
+  if (utf8.length() == 1 && (uchar)utf8.at(0) >= 0x20 && (uchar)utf8.at(0) != 0x7f) {
+    if (m_typedLine.length() >= 256) m_typedLine.remove(0, m_typedLine.length() - 255);
+    m_typedLine.append(text);
+  } else {
+    clearTypedLine();
+  }
+}
+
 void TerminalItem::setLineHeight(qreal height) {
   if (qFuzzyCompare(m_lineHeight, height)) return;
   m_lineHeight = qBound(0.8, height, 3.0);
@@ -306,6 +403,7 @@ void TerminalItem::reset() {
   scrollOffsetChanged();
   scrollMaxChanged();
   clearSearch();
+  clearTypedLine();
   update();
 }
 
@@ -524,7 +622,7 @@ void TerminalItem::start() {
   ghostty_check(ghostty_mouse_encoder_new(nullptr, &m_mouseEncoder), "ghostty_mouse_encoder_new");
 
   // `shell` is a command line, not just a path ("bash -l" is valid).
-  const QStringList shellArgs = QProcess::splitCommand(m_shell);
+  const QStringList shellArgs = shellCommandArgs(m_shell);
   if (shellArgs.isEmpty()) { setError("no shell configured"); return; }
   std::vector<QByteArray> shellArgBytes;
   shellArgBytes.reserve(shellArgs.size());
@@ -553,6 +651,7 @@ void TerminalItem::start() {
   updateMouseEncoderSize();
   if (m_selectionGesture) ghostty_selection_gesture_reset(m_selectionGesture, m_terminal);
   m_selecting = false;
+  clearTypedLine();
   m_cursorPhase = true;
   m_scrollOffset = 0;
   m_newOutputPending = false;
@@ -571,6 +670,7 @@ void TerminalItem::start() {
 }
 
 void TerminalItem::stop() {
+  clearTypedLine();
   m_cursorTimer.stop();
   m_bellTimer.stop();
   m_searchFeedTimer.stop();
@@ -651,6 +751,36 @@ void TerminalItem::stop() {
 
 void TerminalItem::ptyReaderLoop() {
   char buf[4096];
+
+  // Both EOF and POLLHUP mean the shell is gone: reap it, record its status
+  // and clear the running flag on the GUI thread.
+  const auto shellExited = [this]() {
+    int status = -1;
+    {
+      std::lock_guard<std::mutex> lock(m_ptyMutex);
+      if (m_ptyPid > 0) {
+        int waited = 0;
+        while (waitpid(m_ptyPid, &status, WNOHANG) == 0 && waited < 100) {
+          usleep(10000); // 10 ms
+          waited++;
+        }
+        if (waitpid(m_ptyPid, &status, WNOHANG) != 0) {
+          m_ptyPid = -1;
+          if (WIFEXITED(status))
+            m_exitCode = WEXITSTATUS(status);
+          else if (WIFSIGNALED(status))
+            m_exitCode = -WTERMSIG(status);
+          else
+            m_exitCode = -1;
+          exitCodeChanged();
+        }
+        // If still alive, stop() will finish the teardown.
+      }
+    }
+    QMetaObject::invokeMethod(this, [this]() { setProcessRunning(false); },
+                              Qt::QueuedConnection);
+  };
+
   while (m_running) {
     int fd;
     {
@@ -672,7 +802,7 @@ void TerminalItem::ptyReaderLoop() {
     }
     if (pr == 0) continue; // timeout: loop and re-check m_running / fd
     if (!(pfd.revents & POLLIN)) {
-      // Hangup or error on the master fd -> the shell has gone away.
+      if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) shellExited();
       break;
     }
 
@@ -695,34 +825,7 @@ void TerminalItem::ptyReaderLoop() {
         }, Qt::QueuedConnection);
       }
     } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-      // End of stream or a fatal read error: the shell has exited.
-      // Reap it (if not already reaped by stop()) and record the exit status.
-      int status = -1;
-      {
-        std::lock_guard<std::mutex> lock(m_ptyMutex);
-        if (m_ptyPid > 0) {
-          int waited = 0;
-          while (waitpid(m_ptyPid, &status, WNOHANG) == 0 && waited < 100) {
-            usleep(10000); // 10 ms
-            waited++;
-          }
-          if (waitpid(m_ptyPid, &status, WNOHANG) == 0) {
-            // Process may still be briefly alive; don't block the reader
-            // thread indefinitely. stop() will finish the teardown.
-          } else {
-            m_ptyPid = -1;
-            if (WIFEXITED(status))
-              m_exitCode = WEXITSTATUS(status);
-            else if (WIFSIGNALED(status))
-              m_exitCode = -WTERMSIG(status);
-            else
-              m_exitCode = -1;
-            exitCodeChanged();
-          }
-        }
-      }
-      QMetaObject::invokeMethod(this, [this]() { setProcessRunning(false); },
-                                Qt::QueuedConnection);
+      shellExited();
       break;
     }
   }
@@ -1156,12 +1259,14 @@ void TerminalItem::geometryChange(const QRectF &newGeometry, const QRectF &oldGe
 bool TerminalItem::event(QEvent *event) {
   if (event->type() == QEvent::FocusIn) {
     m_focused = true;
+    clearTypedLine();
     focusedChanged();
     updateCursorTimer();
     encodeFocus(true);
     return true;
   } else if (event->type() == QEvent::FocusOut) {
     m_focused = false;
+    clearTypedLine();
     focusedChanged();
     updateCursorTimer();
     encodeFocus(false);
@@ -1289,6 +1394,21 @@ void TerminalItem::encodeKey(int key, const QString &text, int mods, bool presse
       ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_SELECTION, nullptr);
       selectionChanged();
       update();
+    }
+
+    trackTypedLine(key, text, mods);
+    if (m_exitClearsScreen && (key == Qt::Key_Return || key == Qt::Key_Enter)) {
+      const bool isExit = (mods == 0 && m_typedLine.trimmed() == QLatin1String("exit"));
+      clearTypedLine();
+      // Full-screen apps (vim, less, ...) own Enter; never hijack it there.
+      if (isExit && !terminalInAlternateScreen()) {
+        // The shell's line editor already holds "exit" — erase it before
+        // clearing so a later Enter cannot exit the shell.
+        const char killLine[] = "\x15"; // Ctrl+U / unix-line-discard
+        ptyWrite(killLine, 1);
+        clearScreenLocal();
+        return;
+      }
     }
   }
 
@@ -1643,6 +1763,7 @@ void TerminalItem::mouseWheel(qreal x, qreal y, qreal deltaX, qreal deltaY) {
 
 void TerminalItem::pasteText(const QString &text) {
   if (!m_running || m_suspended) return;
+  clearTypedLine();
   QByteArray data = text.toUtf8();
   if (data.isEmpty()) return;
 
@@ -1682,6 +1803,7 @@ void TerminalItem::restart() {
 void TerminalItem::focusIn() {
   if (m_suspended) return;
   m_focused = true;
+  clearTypedLine();
   focusedChanged();
   updateCursorTimer();
   setFocus(true);
@@ -1690,6 +1812,7 @@ void TerminalItem::focusIn() {
 
 void TerminalItem::focusOut() {
   m_focused = false;
+  clearTypedLine();
   focusedChanged();
   updateCursorTimer();
   encodeFocus(false);

@@ -208,7 +208,10 @@ emulator screen locally (it is not injected into the running program).
 
 **Shell exit.** A one-click Restart appears showing the exit code or signal,
 alongside a Reset button (RIS / `ESC c`). `reset` is also invokable from the
-C++ plugin.
+C++ plugin. Typing `exit` at the prompt clears the screen like `Ctrl+L`
+instead of ending the shell; the shell stays alive. This does not apply in
+full-screen programs (vim, less, etc.), which keep their own Enter handling.
+Set `exitClearsScreen` to `false` to restore the normal `exit` command.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -226,6 +229,7 @@ C++ plugin.
 | `padding` | `8` | Inner padding in px (0–64) |
 | `cursorStyle` | `""` | `""`=follow app, `bar`, `block`, `underline`, `hollow` |
 | `cursorBlink` | `true` | Blink the cursor when the app requests it |
+| `exitClearsScreen` | `true` | `exit` clears the screen instead of ending the shell |
 
 Centered on the desktop:
 

@@ -50,6 +50,9 @@ class TerminalItem : public QQuickPaintedItem {
   Q_PROPERTY(bool processRunning READ isProcessRunning NOTIFY processRunningChanged)
   Q_PROPERTY(int cursorStyle READ cursorStyle WRITE setCursorStyle NOTIFY themeChanged)
   Q_PROPERTY(bool cursorBlink READ cursorBlink WRITE setCursorBlink NOTIFY themeChanged)
+  // Treat an `exit` command line as a clear-screen request instead of exiting.
+  Q_PROPERTY(bool exitClearsScreen READ exitClearsScreen WRITE setExitClearsScreen
+               NOTIFY exitClearsScreenChanged)
   Q_PROPERTY(qreal lineHeight READ lineHeight WRITE setLineHeight NOTIFY themeChanged)
   Q_PROPERTY(int padding READ padding WRITE setPadding NOTIFY themeChanged)
   Q_PROPERTY(int exitCode READ exitCode NOTIFY exitCodeChanged)
@@ -106,6 +109,8 @@ public:
   void setCursorStyle(int style);
   bool cursorBlink() const { return m_cursorBlink; }
   void setCursorBlink(bool blink);
+  bool exitClearsScreen() const { return m_exitClearsScreen; }
+  void setExitClearsScreen(bool enabled);
   qreal lineHeight() const { return m_lineHeight; }
   void setLineHeight(qreal height);
   int padding() const { return m_padding; }
@@ -116,6 +121,7 @@ signals:
   void themeChanged();
   void enabledChanged();
   void suspendedChanged();
+  void exitClearsScreenChanged();
   void focusedChanged();
   void geometryChangedSignal();
   void errorChanged();
@@ -205,6 +211,10 @@ private:
 
   int m_cursorStyle = -1; // -1 = follow terminal DECSCUSR
   bool m_cursorBlink = true;
+  bool m_exitClearsScreen = true;
+  // Unmodified characters typed at the current prompt, used only to recognize
+  // a literal `exit` command line when Enter is pressed.
+  QString m_typedLine;
   qreal m_lineHeight = 1.0;
   int m_padding = 8;
 
@@ -282,6 +292,9 @@ private:
   QFont terminalFont() const;
   void clearScreenLocal();
   void updateCursorTimer();
+  void trackTypedLine(int key, const QString &text, int mods);
+  void clearTypedLine();
+  bool terminalInAlternateScreen() const;
 
   // Input encoding
   void encodeKey(int key, const QString &text, int mods, bool pressed);

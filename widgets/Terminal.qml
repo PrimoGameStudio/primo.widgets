@@ -33,6 +33,7 @@ Item {
   readonly property real lineHeight: (typeof widgetSettings.lineHeight === "number") ? widgetSettings.lineHeight : 1.0
   readonly property int padding: Math.max(0, Math.round(Number(widgetSettings.padding) || 8))
   readonly property bool cursorBlink: widgetSettings.cursorBlink !== false
+  readonly property bool exitClearsScreen: widgetSettings.exitClearsScreen !== false
   readonly property int cursorStyle: {
     var v = String(widgetSettings.cursorStyle || "").toLowerCase()
     if (v === "bar") return 0
@@ -106,6 +107,7 @@ Item {
       enabled: root.enabled && settings.enabled === true
       suspended: tabUid !== root.activeTabUid || !root.workspaceVisible || !root.visible
       opacityVal: root.opacityVal
+      exitClearsScreen: root.exitClearsScreen
       themeColor: root.themeColor
       themePalette: root.themePalette
       workspaceVisible: root.workspaceVisible
