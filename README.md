@@ -174,7 +174,8 @@ same live panes, so sessions survive.
 
 It renders the terminal cursor (bar/block/underline/hollow block), wide
 characters and grapheme clusters, and SGR styling (bold, italic, faint,
-inverse, underline, strikethrough, overline, 256-color). The cursor blinks
+inverse, single/double/curly/dotted/dashed underline, strikethrough, overline,
+256-color). The cursor blinks
 only while the pane owns focus. Received `BEL` characters flash the pane
 briefly. Cells carrying an OSC 8 hyperlink are underlined and can be opened
 with `Ctrl+click` (`xdg-open`).

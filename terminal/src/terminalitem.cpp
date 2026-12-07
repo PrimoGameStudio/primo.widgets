@@ -197,6 +197,14 @@ void TerminalItem::setShell(const QString &shell) {
 
 QFont TerminalItem::terminalFont() const {
   QFont font(m_fontFamily);
+  // Keep the configured family first, then let Qt fall back to installed
+  // monospace/symbol/emoji faces so box drawing, icons and emoji don't turn
+  // into tofu when the chosen family lacks them.
+  font.setFamilies({m_fontFamily,
+                    QStringLiteral("DejaVu Sans Mono"),
+                    QStringLiteral("Noto Sans Mono"),
+                    QStringLiteral("Noto Sans Symbols"),
+                    QStringLiteral("Noto Color Emoji")});
   // config.json documents fontSize in *pixels*, not points.
   font.setPixelSize(qMax(6, qRound(m_fontSize)));
   font.setStyleHint(QFont::Monospace, QFont::PreferDefault);
@@ -891,6 +899,7 @@ void TerminalItem::updateCellGeometry() {
   // here keeps the baseline integral and independent of QPainter's alignment
   // math inside a stretched cell.
   m_textBaselineOffset = std::floor((m_cellHeight - glyphBox) / 2.0 + fm.ascent());
+  m_textAscent = fm.ascent();
 
   if (m_enabled && width() > 0 && height() > 0) {
     const qreal availW = qMax(1.0, width() - 2.0 * m_padding);
@@ -957,22 +966,43 @@ static QColor ghosttyStyleColorToQColor(const GhosttyStyleColor &color,
   return fallback;
 }
 
-static void drawDecoration(QPainter *p, const QRectF &r, const QColor &color, int kind) {
+static void drawDecoration(QPainter *p, const QRectF &r, qreal baseline,
+                           const QColor &color, int kind) {
+  // GhosttySgrUnderline values. Decorations follow the text baseline rather
+  // than the cell box so they stay attached when lineHeight stretches rows.
   if (kind == 0 /* none */) return;
   p->setPen(color);
-  if (kind == 2 /* double */) {
-    p->drawLine(r.left(), r.bottom() - 1, r.right(), r.bottom() - 1);
-    p->drawLine(r.left(), r.bottom() - 4, r.right(), r.bottom() - 4);
-  } else if (kind == 3 /* curly */) {
-    // Approximate a curly underline with a short zig-zag.
-    QPointF prev(r.left(), r.bottom() - 2);
-    for (qreal x = r.left() + r.width() / 6; x <= r.right() + 0.1; x += r.width() / 6) {
-      const QPointF next(x, r.bottom() - (int(qRound(x / (r.width() / 6))) % 2 ? 4 : 1));
-      p->drawLine(prev, next);
-      prev = next;
+  const qreal left = r.left();
+  const qreal right = r.right();
+  const qreal y = baseline + 2.0;
+  switch (kind) {
+    case 2: // double
+      p->drawLine(left, y - 1.0, right, y - 1.0);
+      p->drawLine(left, y + 2.0, right, y + 2.0);
+      break;
+    case 3: { // curly: small zig-zag below the baseline
+      const qreal step = qMax(2.0, r.width() / 6.0);
+      QPointF prev(left, y);
+      bool up = true;
+      for (qreal x = left + step; x <= right + 0.1; x += step) {
+        const QPointF next(x, up ? y - 1.0 : y + 2.0);
+        p->drawLine(prev, next);
+        prev = next;
+        up = !up;
+      }
+      break;
     }
-  } else {
-    p->drawLine(r.left(), r.bottom() - 2, r.right(), r.bottom() - 2);
+    case 4: // dotted
+      for (qreal x = left; x < right; x += 4.0)
+        p->drawLine(QPointF(x, y), QPointF(qMin(x + 1.0, right), y));
+      break;
+    case 5: // dashed
+      for (qreal x = left; x < right; x += 7.0)
+        p->drawLine(QPointF(x, y), QPointF(qMin(x + 4.0, right), y));
+      break;
+    default: // single
+      p->drawLine(left, y, right, y);
+      break;
   }
 }
 
@@ -1127,26 +1157,27 @@ void TerminalItem::paint(QPainter *painter) {
         fp.drawText(QPointF(textX, y + m_textBaselineOffset), text);
       }
 
+      const qreal textBaseline = y + m_textBaselineOffset;
       const QColor underlineColor =
           ghosttyStyleColorToQColor(style.underline_color, palette, cellFg);
-      drawDecoration(&fp, cellRect, underlineColor, style.underline);
+      drawDecoration(&fp, cellRect, textBaseline, underlineColor, style.underline);
       if (style.strikethrough) {
         fp.setPen(cellFg);
-        fp.drawLine(cellRect.left(), cellRect.center().y(),
-                    cellRect.right(), cellRect.center().y());
+        const qreal strikeY = textBaseline - m_textAscent * 0.35;
+        fp.drawLine(cellRect.left(), strikeY, cellRect.right(), strikeY);
       }
       if (style.overline) {
         fp.setPen(cellFg);
-        fp.drawLine(cellRect.left(), cellRect.top() + 1,
-                    cellRect.right(), cellRect.top() + 1);
+        const qreal overY = textBaseline - m_textAscent + 1.0;
+        fp.drawLine(cellRect.left(), overY, cellRect.right(), overY);
       }
 
       // Cells carrying an OSC 8 hyperlink get a thin underline so they are
       // recognizable as clickable (opened with Ctrl+click).
       if (hasLink) {
         fp.setPen(cellFg);
-        fp.drawLine(cellRect.left(), cellRect.bottom() - 1,
-                    cellRect.right(), cellRect.bottom() - 1);
+        fp.drawLine(cellRect.left(), textBaseline + 2.0,
+                    cellRect.right(), textBaseline + 2.0);
       }
 
       col += span;
@@ -1247,10 +1278,11 @@ void TerminalItem::paint(QPainter *painter) {
 
       int style = m_cursorStyle >= 0 ? m_cursorStyle : ghostStyle;
       switch (style) {
-        case 2: // underline
+        case 2: // underline - follow the text baseline, not the stretched cell
           cursorColor.setAlphaF(0.9);
           painter->fillRect(
-              QRectF(cell.left(), cell.bottom() - 3, cell.width(), 3), cursorColor);
+              QRectF(cell.left(), cell.top() + m_textBaselineOffset + 2.0,
+                     cell.width(), 2.0), cursorColor);
           break;
         case 0: // bar
           painter->fillRect(QRectF(cell.left(), cell.top(), qMax(2.0, m_cellWidth / 8.0),
