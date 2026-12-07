@@ -225,7 +225,7 @@ Set `exitClearsScreen` to `false` to restore the normal `exit` command.
 | `shell` | `""` | `""`=`$SHELL`, or a custom shell command line |
 | `fontFamily` | `"monospace"` | Font family for terminal text |
 | `fontSize` | `14` | Font size in pixels |
-| `lineHeight` | `1.0` | Line-height multiplier (0.8–3) |
+| `lineHeight` | `1.0` | Line-height multiplier (1.0–3.0; lower values are clamped to 1.0) |
 | `padding` | `8` | Inner padding in px (0–64) |
 | `cursorStyle` | `""` | `""`=follow app, `bar`, `block`, `underline`, `hollow` |
 | `cursorBlink` | `true` | Blink the cursor when the app requests it |

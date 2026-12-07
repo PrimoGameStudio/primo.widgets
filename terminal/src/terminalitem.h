@@ -222,6 +222,9 @@ private:
   int m_rows;
   qreal m_cellWidth;
   qreal m_cellHeight;
+  // Integer y offset from a row's top to its text baseline, computed once per
+  // font/geometry change so text does not drift with fractional cell heights.
+  qreal m_textBaselineOffset = 0;
 
   // Local selection state
   bool m_selecting = false;

@@ -13,6 +13,7 @@
 #include <QSet>
 
 #include <vector>
+#include <cmath>
 
 #include <unistd.h>
 #include <stdlib.h>
@@ -291,7 +292,10 @@ void TerminalItem::trackTypedLine(int key, const QString &text, int mods) {
 
 void TerminalItem::setLineHeight(qreal height) {
   if (qFuzzyCompare(m_lineHeight, height)) return;
-  m_lineHeight = qBound(0.8, height, 3.0);
+  // Below 1.0 the cell is shorter than the font's ascent/descent box, so
+  // neighbouring rows erase the tops and bottoms of glyphs. Clamp instead of
+  // letting the multiplier produce clipped, broken-looking text.
+  m_lineHeight = qBound(1.0, height, 3.0);
   m_forceFullRedraw = true;
   updateCellGeometry();
   themeChanged();
@@ -877,8 +881,16 @@ void TerminalItem::updateCellGeometry() {
     m_styleFonts[i] = f;
   }
   QFontMetricsF fm(m_font);
-  m_cellWidth = qMax(4.0, fm.horizontalAdvance(QLatin1Char('M')));
-  m_cellHeight = qMax(8.0, fm.lineSpacing() * m_lineHeight);
+  // Keep the grid on whole pixels. Fractional cell sizes put every row's text
+  // at a different subpixel offset and leave antialiased seams between the
+  // row background fills, which makes output look uneven and blurry.
+  m_cellWidth = qMax(4.0, std::ceil(fm.horizontalAdvance(QLatin1Char('M'))));
+  const qreal glyphBox = fm.ascent() + fm.descent();
+  m_cellHeight = qMax(8.0, qMax(glyphBox + 1.0, std::ceil(fm.lineSpacing() * m_lineHeight)));
+  // Place a single text line at this offset from the row's top. Computing it
+  // here keeps the baseline integral and independent of QPainter's alignment
+  // math inside a stretched cell.
+  m_textBaselineOffset = std::floor((m_cellHeight - glyphBox) / 2.0 + fm.ascent());
 
   if (m_enabled && width() > 0 && height() > 0) {
     const qreal availW = qMax(1.0, width() - 2.0 * m_padding);
@@ -1045,7 +1057,9 @@ void TerminalItem::paint(QPainter *painter) {
 
       const qreal x = m_padding + col * m_cellWidth;
       const QRectF cellRect(x, y, span * m_cellWidth, m_cellHeight);
-      fp.fillRect(cellRect, m_background);
+      // The row was cleared once above; filling every cell here again is
+      // redundant and can paint over the descenders of the row above when the
+      // cell box is tight.
 
       if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GHOSTTY_CELL_WIDE_SPACER_HEAD) {
         col += span;
@@ -1101,7 +1115,16 @@ void TerminalItem::paint(QPainter *painter) {
 
       if (!style.invisible) {
         fp.setPen(cellFg);
-        fp.drawText(cellRect, Qt::AlignHCenter | Qt::AlignVCenter, text);
+        // Draw at the precomputed baseline. AlignVCenter would recompute the
+        // baseline from the font's own box for each stretched cell, so glyphs
+        // drift relative to the grid when lineHeight != 1.
+        qreal textX = x;
+        if (span > 1) {
+          const qreal textWidth = QFontMetricsF(fp.font()).horizontalAdvance(text);
+          // Never let an oversized cluster spill back into the previous cell.
+          textX = qMax(x, x + (span * m_cellWidth - textWidth) / 2.0);
+        }
+        fp.drawText(QPointF(textX, y + m_textBaselineOffset), text);
       }
 
       const QColor underlineColor =
