@@ -20,6 +20,7 @@ Item {
   readonly property alias terminalItem: terminal
 
   signal focusRequested(var pane)
+  signal titleChanged(string title)
   signal findRequested()
   signal newTabRequested()
   signal splitRequested(string direction)
@@ -77,6 +78,7 @@ Item {
     }
 
     onFindRequested: root.findRequested()
+    onTitleChanged: root.titleChanged(terminal.title)
     onNewTabRequested: root.newTabRequested()
     onSplitRequested: root.splitRequested(direction)
     onClosePaneRequested: root.closeRequested()

@@ -87,6 +87,10 @@ Item {
   property bool findVisible: false
   property string findText: ""
 
+  // OSC 0/2 titles (or shortened OSC 7 paths), keyed by pane uid. Reassigned
+  // as a whole so tab-label bindings re-evaluate when a title changes.
+  property var paneTitles: ({})
+
   width: widgetWidth
   height: widgetHeight
   x: parent ? Math.round(parent.width * root.xRatio - width / 2) : 0
@@ -123,6 +127,7 @@ Item {
         root.focusRequested()
       }
       onFindRequested: root.showFindBar()
+      onTitleChanged: root.setPaneTitle(paneUid, title)
       onNewTabRequested: root.newTab()
       onSplitRequested: root.split(direction)
       onCloseRequested: root.closePaneAtUid(paneUid)
@@ -137,6 +142,37 @@ Item {
       lineHeight: root.lineHeight, padding: root.padding,
       cursorStyle: root.cursorStyle, cursorBlink: root.cursorBlink
     }
+  }
+
+  // Live terminal titles (OSC 0/2) and working directories (OSC 7).
+  function setPaneTitle(uid, title) {
+    var current = root.paneTitles[uid] || ""
+    if (current === title) return
+    var updated = {}
+    for (var key in root.paneTitles) updated[key] = root.paneTitles[key]
+    if (title && title.length > 0) updated[uid] = title
+    else delete updated[uid]
+    root.paneTitles = updated
+  }
+
+  function titleForTab(tab) {
+    if (!tab || !tab.panes || tab.panes.length === 0) return ""
+    var focusedUid = -1
+    for (var i = 0; i < root.paneItems.length; ++i) {
+      var entry = root.paneItems[i]
+      if (entry.item && entry.item.terminalItem === root.focusedPane) {
+        focusedUid = entry.uid
+        break
+      }
+    }
+    for (var p = 0; p < tab.panes.length; ++p) {
+      if (tab.panes[p].uid === focusedUid) {
+        var focusedTitle = root.paneTitles[focusedUid]
+        return (focusedTitle && focusedTitle.length > 0) ? focusedTitle : tab.title
+      }
+    }
+    var firstTitle = root.paneTitles[tab.panes[0].uid]
+    return (firstTitle && firstTitle.length > 0) ? firstTitle : tab.title
   }
 
   function syncPaneItems() {
@@ -255,7 +291,7 @@ Item {
             : "#2a2a3e"
           Text {
             anchors.centerIn: parent
-            text: modelData.title
+            text: root.titleForTab(modelData)
             color: (model.index === root.activeTab) ? "#000000" : "#cccccc"
             font.pixelSize: 10
             elide: Text.ElideRight

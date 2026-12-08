@@ -9,6 +9,7 @@
 #include <QClipboard>
 #include <QDesktopServices>
 #include <QUrl>
+#include <QDir>
 #include <QDateTime>
 #include <QSet>
 
@@ -416,6 +417,7 @@ void TerminalItem::reset() {
   scrollMaxChanged();
   clearSearch();
   clearTypedLine();
+  refreshTitle(); // RIS clears the reported title and working directory
   update();
 }
 
@@ -526,6 +528,10 @@ void TerminalItem::installTerminalCallbacks() {
   ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_USERDATA, this);
   ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_BELL,
                        reinterpret_cast<const void *>(TerminalItem::bellCallback));
+  ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,
+                       reinterpret_cast<const void *>(TerminalItem::terminalMetadataCallback));
+  ghostty_terminal_set(m_terminal, GHOSTTY_TERMINAL_OPT_PWD_CHANGED,
+                       reinterpret_cast<const void *>(TerminalItem::terminalMetadataCallback));
 }
 
 void TerminalItem::bellCallback(GhosttyTerminal terminal, void *userdata) {
@@ -535,6 +541,13 @@ void TerminalItem::bellCallback(GhosttyTerminal terminal, void *userdata) {
   // The callback fires on an arbitrary (terminal-internal) thread; marshal to
   // the GUI thread before touching Qt state.
   QMetaObject::invokeMethod(self, "bellFlash", Qt::QueuedConnection);
+}
+
+void TerminalItem::terminalMetadataCallback(GhosttyTerminal terminal, void *userdata) {
+  Q_UNUSED(terminal);
+  auto *self = static_cast<TerminalItem *>(userdata);
+  if (!self) return;
+  QMetaObject::invokeMethod(self, [self]() { self->refreshTitle(); }, Qt::QueuedConnection);
 }
 
 void TerminalItem::onCursorBlink() {
@@ -674,6 +687,7 @@ void TerminalItem::start() {
   exitCodeChanged();
   setProcessRunning(true);
   installTerminalCallbacks();
+  refreshTitle(); // clear any title left over from the previous shell
   m_forceFullRedraw = true;
   updateCursorTimer();
 
@@ -758,6 +772,10 @@ void TerminalItem::stop() {
     m_mouseEncoder = nullptr;
   }
 
+  if (!m_title.isEmpty()) {
+    m_title.clear();
+    titleChanged();
+  }
   setProcessRunning(false);
 }
 
@@ -833,6 +851,7 @@ void TerminalItem::ptyReaderLoop() {
         QMetaObject::invokeMethod(this, [this]() {
           m_updatePending = false;
           update();
+          refreshTitle(); // safety net if the terminal callback races with output
           if (!m_suspended) m_searchFeedTimer.start();
         }, Qt::QueuedConnection);
       }
@@ -928,6 +947,55 @@ void TerminalItem::clearError() { m_lastError.clear(); errorChanged(); }
 void TerminalItem::setError(const QString &err) {
   m_lastError = err;
   errorChanged();
+}
+
+// OSC 7 often reports a file:// URL; make it a short, human-readable path.
+static QString shortenedPwd(const QString &raw) {
+  QString path = raw;
+  if (path.startsWith(QLatin1String("file://"))) {
+    const QUrl url(path);
+    if (url.isLocalFile()) path = url.toLocalFile();
+  }
+  while (path.length() > 1 && path.endsWith(QLatin1Char('/'))) path.chop(1);
+
+  const QString home = QDir::homePath();
+  if (!home.isEmpty()) {
+    if (path == home) return QStringLiteral("~");
+    if (path.startsWith(home + QLatin1Char('/')))
+      path = QStringLiteral("~") + path.mid(home.length());
+  }
+  if (path.length() > 28) {
+    const QStringList parts = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    if (parts.size() >= 2)
+      return QStringLiteral("…/") + parts.at(parts.size() - 2) + QLatin1Char('/') + parts.last();
+    return QStringLiteral("…") + path.right(27);
+  }
+  return path;
+}
+
+void TerminalItem::refreshTitle() {
+  if (!m_terminal) return;
+  QString candidate;
+  {
+    std::lock_guard<std::recursive_mutex> lock(m_terminalMutex);
+    GhosttyString value = {};
+    if (ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_TITLE, &value) == GHOSTTY_SUCCESS
+        && value.len > 0 && value.ptr) {
+      candidate = QString::fromUtf8(reinterpret_cast<const char *>(value.ptr), (int)value.len);
+    }
+    if (candidate.isEmpty()) {
+      GhosttyString pwd = {};
+      if (ghostty_terminal_get(m_terminal, GHOSTTY_TERMINAL_DATA_PWD, &pwd) == GHOSTTY_SUCCESS
+          && pwd.len > 0 && pwd.ptr) {
+        const QString raw = QString::fromUtf8(reinterpret_cast<const char *>(pwd.ptr), (int)pwd.len);
+        candidate = shortenedPwd(raw);
+      }
+    }
+  }
+  if (candidate != m_title) {
+    m_title = candidate;
+    titleChanged();
+  }
 }
 
 void TerminalItem::setProcessRunning(bool running) {

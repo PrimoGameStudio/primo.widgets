@@ -47,6 +47,8 @@ class TerminalItem : public QQuickPaintedItem {
   Q_PROPERTY(int cols READ cols NOTIFY geometryChangedSignal)
   Q_PROPERTY(int rows READ rows NOTIFY geometryChangedSignal)
   Q_PROPERTY(QString lastError READ lastError NOTIFY errorChanged)
+  // Title reported by OSC 0/2, or a shortened OSC 7 working directory.
+  Q_PROPERTY(QString title READ title NOTIFY titleChanged)
   Q_PROPERTY(bool processRunning READ isProcessRunning NOTIFY processRunningChanged)
   Q_PROPERTY(int cursorStyle READ cursorStyle WRITE setCursorStyle NOTIFY themeChanged)
   Q_PROPERTY(bool cursorBlink READ cursorBlink WRITE setCursorBlink NOTIFY themeChanged)
@@ -103,6 +105,7 @@ public:
   int rows() const { return m_rows; }
 
   QString lastError() const { return m_lastError; }
+  QString title() const { return m_title; }
   bool isProcessRunning() const { return m_processRunning; }
 
   int cursorStyle() const { return m_cursorStyle; }
@@ -125,6 +128,7 @@ signals:
   void focusedChanged();
   void geometryChangedSignal();
   void errorChanged();
+  void titleChanged();
   void processRunningChanged();
   void copied(const QString &text);
   void exitCodeChanged();
@@ -207,6 +211,7 @@ private:
   bool m_suspended = false;
   bool m_focused;
   QString m_lastError;
+  QString m_title;
   bool m_processRunning;
 
   int m_cursorStyle = -1; // -1 = follow terminal DECSCUSR
@@ -320,6 +325,9 @@ private:
   // Scrollback / rendering helpers
   void installTerminalCallbacks();
   static void bellCallback(GhosttyTerminal terminal, void *userdata);
+  // Used for both the title (OSC 0/2) and pwd (OSC 7) callbacks.
+  static void terminalMetadataCallback(GhosttyTerminal terminal, void *userdata);
+  void refreshTitle();                // rebuild m_title on the GUI thread
   void driveSearch();                 // feed + tick the search once
   void updateSearchFromState();       // refresh QML-exposed search state
   qreal scrollOffsetMax() const;
