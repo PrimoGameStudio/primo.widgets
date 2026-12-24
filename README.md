@@ -32,7 +32,7 @@ All text widgets share one bottom-layer surface per output.
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/primo/primo.widgets
+omarchy plugin add https://github.com/PrimoGameStudio/primo.widgets
 omarchy restart shell
 ```
 
