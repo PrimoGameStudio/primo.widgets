@@ -3,7 +3,7 @@
   "id": "primo.primowidgets",
   "name": "PrimoWidgets",
   "version": "0.7.0",
-  "author": "primo",
+  "author": "PrimoGameStudio",
   "description": "Desktop widgets on the bottom layer — clock, date, cava, power flow, steam, sticky notes, and terminal.",
   "kinds": ["service"],
   "keepLoaded": true,
